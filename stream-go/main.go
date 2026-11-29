@@ -85,7 +85,13 @@ var (
 
 	prefetchMu      sync.Mutex
 	activePrefetch  = make(map[int]bool)
-	prefetchSem     = make(chan struct{}, 4)
+	prefetchSem     = make(chan struct{}, 2)
+
+	// Global concurrency & memory bounds
+	globalFetchSem  = make(chan struct{}, 16)
+	shmWriteCh      = make(chan shmWriteJob, 8)
+	headWriteMu     sync.Mutex
+	activeHeadWrite = make(map[int]bool)
 
 	hotMu           sync.Mutex
 	hotViewers      = make(map[int]map[string]time.Time)
@@ -119,6 +125,11 @@ type inflightCall struct {
 	done chan struct{}
 	data []byte
 	err  error
+}
+
+type shmWriteJob struct {
+	path string
+	data []byte
 }
 
 type cachedDoc struct {
@@ -342,7 +353,7 @@ func (w *BotWorker) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) 
 	if c, ok := w.dcClients[dcID]; ok {
 		return c, nil
 	}
-	inv, err := w.client.DC(ctx, dcID, 2)
+	inv, err := w.client.DC(ctx, dcID, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -767,6 +778,14 @@ func writeFileAtomic(path string, data []byte) {
 	}
 }
 
+func enqueueSHMWrite(path string, data []byte) {
+	select {
+	case shmWriteCh <- shmWriteJob{path: path, data: data}:
+	default:
+		// Drop SHM cache write under heavy load instead of piling up RAM
+	}
+}
+
 func findSSDCached(msgID int) string {
 	for _, pfx := range []string{"", "hot_"} {
 		p := filepath.Join(transcodedDir, fmt.Sprintf("%s%d.mp4", pfx, msgID))
@@ -884,18 +903,45 @@ func prefetchPart(msgID int, offset, length int64, outPath string) {
 
 	aligned := (offset / chunkAlign) * chunkAlign
 	skip := offset - aligned
-	need := length + skip
-	buf := make([]byte, 0, need)
-	for cur := aligned; int64(len(buf)) < need; cur += chunkSize {
+	tmp := outPath + ".tmp"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return
+	}
+	var written int64
+	remSkip := skip
+	for cur := aligned; written < length; cur += chunkSize {
 		b, err := fetchBlockSingleflight(ctx, msgID, cur, chunkSize, false)
 		if err != nil || len(b) == 0 {
+			f.Close()
+			_ = os.Remove(tmp)
 			return
 		}
-		buf = append(buf, b...)
+		chunk := b
+		if remSkip > 0 {
+			if remSkip >= int64(len(chunk)) {
+				remSkip -= int64(len(chunk))
+				continue
+			}
+			chunk = chunk[remSkip:]
+			remSkip = 0
+		}
+		if int64(len(chunk)) > length-written {
+			chunk = chunk[:length-written]
+		}
+		n, werr := f.Write(chunk)
+		if werr != nil {
+			f.Close()
+			_ = os.Remove(tmp)
+			return
+		}
+		written += int64(n)
 	}
-	if int64(len(buf)) > skip {
-		end := min(int64(len(buf)), skip+length)
-		writeFileAtomic(outPath, buf[skip:end])
+	f.Close()
+	if written > 0 {
+		_ = os.Rename(tmp, outPath)
+	} else {
+		_ = os.Remove(tmp)
 	}
 }
 
@@ -1041,6 +1087,14 @@ func fetchBlockSingleflight(ctx context.Context, msgID int, alignedOffset int64,
 		inflightMu.Unlock()
 	}()
 
+	select {
+	case globalFetchSem <- struct{}{}:
+		defer func() { <-globalFetchSem }()
+	case <-ctx.Done():
+		call.err = ctx.Err()
+		return nil, ctx.Err()
+	}
+
 	cid := getStorageChannelID()
 	excluded := make(map[*BotWorker]bool)
 	var lastErr error
@@ -1063,9 +1117,7 @@ func fetchBlockSingleflight(ctx context.Context, msgID int, alignedOffset int64,
 		if err == nil && len(data) > 0 {
 			w.totalBytes.Add(int64(len(data)))
 			if cacheSHM && limit == chunkSize && len(data) == chunkSize && alignedOffset%chunkAlign == 0 {
-				cp := make([]byte, len(data))
-				copy(cp, data)
-				go writeFileAtomic(blkPath, cp)
+				enqueueSHMWrite(blkPath, data)
 			}
 			call.data = data
 			return data, nil
@@ -1328,8 +1380,8 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		simLeft -= take
 	}
 
-	// Sliding window of 4 parallel fetchers (max 4MB in flight per stream)
-	const parallelFetchers = 4
+	// Sliding window of 2 parallel fetchers with global concurrency cap
+	const parallelFetchers = 2
 	sem := make(chan struct{}, parallelFetchers)
 	go func() {
 		for _, job := range jobs {
@@ -1340,7 +1392,6 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 			j := job
 			go func() {
-				defer func() { <-sem }()
 				data, err := fetchBlockSingleflight(ctx, msgID, j.alignedOff, j.reqLimit, j.cacheBlk)
 				j.resultCh <- struct {
 					data []byte
@@ -1351,17 +1402,33 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	var headBuf []byte
+	var headOwned bool
 	if start == 0 {
 		if _, err := os.Stat(headPath); err != nil {
-			headBuf = make([]byte, 0, headCacheSize)
+			headWriteMu.Lock()
+			if !activeHeadWrite[msgID] && len(activeHeadWrite) < 4 {
+				activeHeadWrite[msgID] = true
+				headOwned = true
+			}
+			headWriteMu.Unlock()
+			if headOwned {
+				defer func() {
+					headWriteMu.Lock()
+					delete(activeHeadWrite, msgID)
+					headWriteMu.Unlock()
+				}()
+				headBuf = make([]byte, 0, min(headCacheSize, totalSize))
+			}
 		}
 	}
 
-	for _, job := range jobs {
+	for i, job := range jobs {
 		select {
 		case <-ctx.Done():
 			return
 		case res := <-job.resultCh:
+			<-sem
+			jobs[i] = nil
 			if res.err != nil || len(res.data) == 0 {
 				statErrors.Add(1)
 				return
@@ -1389,7 +1456,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(headBuf) >= 262144 {
-		go writeFileAtomic(headPath, headBuf)
+		enqueueSHMWrite(headPath, headBuf)
 	}
 }
 
@@ -1428,7 +1495,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":         "ok",
 		"engine":         "go-gotd",
-		"version":        "1.2",
+		"version":        "1.3-lowram",
 		"uptime":         int(time.Since(startTime).Seconds()),
 		"go_heap_mb":     float64(mem.HeapAlloc) / (1024 * 1024),
 		"go_sys_mb":      float64(mem.Sys) / (1024 * 1024),
@@ -1490,8 +1557,22 @@ func main() {
 	defer stop()
 
 	tokens := loadBotTokens()
-	log.Printf("DarkMora Go Turbo Streamer v1.1 starting with %d bots on http://%s", len(tokens), listenAddr)
+	log.Printf("DarkMora Go Turbo Streamer v1.3-lowram starting with %d bots on http://%s", len(tokens), listenAddr)
 	pool.init(ctx, tokens)
+
+	// Bounded SHM cache writer pool (2 workers, no unbounded goroutines)
+	for i := 0; i < 2; i++ {
+		go func() {
+			for {
+				select {
+				case job := <-shmWriteCh:
+					writeFileAtomic(job.path, job.data)
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
 
 	// Background SHM LRU cleaner (45s)
 	go func() {
