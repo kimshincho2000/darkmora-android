@@ -42,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uz.darkmora.admin.R
 import uz.darkmora.admin.data.*
@@ -92,6 +93,19 @@ fun AdminMainScreen(
         animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
         label = "refresh_deg"
     )
+
+    // Auto-refresh live metrics every 30 seconds while app is open
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            try {
+                val dashRes = AdminApi.getDashboardStats(adminToken)
+                if (dashRes.ok && dashRes.data != null) {
+                    dashboard = dashRes.data
+                }
+            } catch (_: Exception) {}
+        }
+    }
 
     LaunchedEffect(refreshTick) {
         isRefreshing = true
@@ -187,14 +201,16 @@ fun AdminMainScreen(
                                 fontSize = 16.5.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
-                            val online = dashboard?.overview?.onlineCount ?: 0
+                            val liveM = dashboard?.liveMetrics
+                            val online = liveM?.online15m ?: (dashboard?.overview?.onlineCount ?: 0)
+                            val streamingNow = liveM?.streaming5m ?: 0
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 PulsingOnlineDot(color = AccentEmerald)
                                 Text(
-                                    "$online onlayn • $adminLabel",
+                                    "$online onlayn ($streamingNow video) • $adminLabel",
                                     color = TextSecondary,
                                     fontSize = 11.5.sp
                                 )
@@ -304,6 +320,7 @@ fun AdminMainScreen(
                     0 -> {
                         val ov = dashboard?.overview
                         val sys = dashboard?.system
+                        val lm = dashboard?.liveMetrics
                         val analytics = dashboard?.dailyAnalytics
                         val history = (analytics?.history ?: emptyList()).reversed()
 
@@ -312,45 +329,264 @@ fun AdminMainScreen(
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            item {
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    StatCard(
-                                        title = "Kunlik faol (DAU)",
-                                        value = "${ov?.todayUnique ?: 0}",
-                                        sub = "Kecha: ${ov?.yesterdayUnique ?: 0} • Bot: ${analytics?.botTodayActive ?: 0}",
-                                        accent = AccentEmerald,
-                                        index = 0,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    StatCard(
-                                        title = "Foydalanuvchilar",
-                                        value = "${ov?.totalUsers ?: 0}",
-                                        sub = "Sessiyalar: ${ov?.totalSessions ?: 0}",
-                                        accent = AccentBlue,
-                                        index = 1,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                            // 1. REAL-TIME LIVE PULSE CARD (5m / 15m / 1h + Watching Now)
+                            if (lm != null) {
+                                item {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .staggeredAppear(0)
+                                            .liquidGlass(RoundedCornerShape(24.dp), tint = AccentEmerald)
+                                            .padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                PulsingOnlineDot(color = AccentEmerald)
+                                                Text("JONLI HOZIR", color = TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.ExtraBold)
+                                            }
+                                            Text(
+                                                text = "Yangilandi: ${lm.updatedAt ?: ""}",
+                                                color = TextMuted,
+                                                fontSize = 10.5.sp
+                                            )
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(16.dp))
+                                                    .background(Color.White.copy(alpha = 0.06f))
+                                                    .padding(10.dp)
+                                            ) {
+                                                Text("5 daqiqa", color = TextMuted, fontSize = 10.sp)
+                                                Text("${lm.online5m} odam", color = AccentEmerald, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+                                                Text("${lm.streaming5m} video", color = TextSecondary, fontSize = 10.5.sp)
+                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(16.dp))
+                                                    .background(Color.White.copy(alpha = 0.06f))
+                                                    .padding(10.dp)
+                                            ) {
+                                                Text("15 daqiqa", color = TextMuted, fontSize = 10.sp)
+                                                Text("${lm.online15m} odam", color = AccentCyan, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+                                                Text("${lm.streaming15m} video", color = TextSecondary, fontSize = 10.5.sp)
+                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(16.dp))
+                                                    .background(Color.White.copy(alpha = 0.06f))
+                                                    .padding(10.dp)
+                                            ) {
+                                                Text("Oxirgi 1 soat", color = TextMuted, fontSize = 10.sp)
+                                                Text("${lm.online1h} odam", color = AccentViolet, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+                                                Text("${lm.streamGb1h} GB", color = TextSecondary, fontSize = 10.5.sp)
+                                            }
+                                        }
+
+                                        val watchingNow = lm.watchingNow ?: emptyList()
+                                        if (watchingNow.isNotEmpty()) {
+                                            Text("Ayni damda ko'rilayotganlar:", color = TextSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                watchingNow.take(5).forEach { w ->
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clip(RoundedCornerShape(12.dp))
+                                                            .background(Color.White.copy(alpha = 0.05f))
+                                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text(
+                                                            "▶ ${w.title}",
+                                                            color = TextPrimary,
+                                                            fontSize = 12.sp,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f)
+                                                        )
+                                                        Text(
+                                                            "${w.viewers} kishi",
+                                                            color = AccentEmerald,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 2. STREAM TRAFFIC (GB) & TODAY VS YESTERDAY
+                                item {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        StatCard(
+                                            title = "Bugun Stream (GB)",
+                                            value = "${lm.todayStreamGb} GB",
+                                            sub = "Kecha: ${lm.yesterdayStreamGb} GB • 7k: ${lm.totalStreamGb7d} GB",
+                                            accent = AccentCyan,
+                                            index = 1,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        StatCard(
+                                            title = "Bugun Real Odam",
+                                            value = "${lm.todayHumans}",
+                                            sub = "Video: ${lm.todayStreamers} • Botlar: ${lm.todayBots}",
+                                            accent = AccentEmerald,
+                                            index = 2,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
                                 }
                             }
 
                             item {
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     StatCard(
-                                        title = "Jami ko'rishlar",
-                                        value = formatCount(ov?.totalViews ?: 0),
-                                        sub = "Bugun harakat: ${ov?.todayTotal ?: 0}",
-                                        accent = AccentViolet,
-                                        index = 2,
+                                        title = "Kunlik faol (DAU)",
+                                        value = "${ov?.todayUnique ?: 0}",
+                                        sub = "Kecha: ${ov?.yesterdayUnique ?: 0} • TG Bot: ${analytics?.botTodayActive ?: 0}",
+                                        accent = AccentBlue,
+                                        index = 3,
                                         modifier = Modifier.weight(1f)
                                     )
                                     StatCard(
                                         title = "Anime / Qismlar",
                                         value = "${ov?.totalAnime ?: 0}",
-                                        sub = "${ov?.totalEpisodes ?: 0} ta qism • ${ov?.pendingRequests ?: 0} so'rov",
+                                        sub = "${ov?.totalEpisodes ?: 0} qism • ${ov?.totalUsers ?: 0} user",
                                         accent = AccentAmber,
-                                        index = 3,
+                                        index = 4,
                                         modifier = Modifier.weight(1f)
                                     )
+                                }
+                            }
+
+                            // 3. GO VIDEO STREAM ENGINE & PLATFORMS CARD
+                            if (lm != null) {
+                                item {
+                                    val eng = lm.streamEngine
+                                    val engColor = if (eng?.online == true) AccentEmerald else AccentRose
+                                    val uptimeH = (eng?.uptimeSec ?: 0L) / 3600L
+                                    val uptimeM = ((eng?.uptimeSec ?: 0L) % 3600L) / 60L
+                                    val err502 = lm.errors502Today
+                                    val devs = analytics?.devices
+                                    val mobCnt = devs?.get("mobile") ?: 0
+                                    val deskCnt = devs?.get("desktop") ?: 0
+                                    val totDev = max(1, mobCnt + deskCnt)
+                                    val mobPct = (mobCnt * 100) / totDev
+                                    val deskPct = 100 - mobPct
+
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .staggeredAppear(5)
+                                            .liquidGlass(RoundedCornerShape(24.dp), tint = AccentViolet)
+                                            .padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(9.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text("Go Stream Engine", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                            Text(
+                                                text = if (eng?.online == true) "● ${eng.onlineBots}/${eng.totalBots} bot" else "● OFFLINE",
+                                                color = engColor,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Text(
+                                            text = "Heap: ${eng?.heapMb ?: 0f} MB • Uzatilgan: ${eng?.servedGb ?: 0f} GB • Uptime: ${uptimeH}s ${uptimeM}d",
+                                            color = TextSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .liquidGlassPill(
+                                                        tint = if (err502 == 0) AccentEmerald else AccentAmber,
+                                                        glassAlpha = 0.13f,
+                                                        borderAlpha = 0.30f
+                                                    )
+                                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                                            ) {
+                                                Text(
+                                                    if (err502 == 0) "502 Xato: 0 (A'lo)" else "502 Xato: $err502",
+                                                    color = TextPrimary,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .liquidGlassPill(tint = AccentBlue, glassAlpha = 0.12f, borderAlpha = 0.28f)
+                                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                                            ) {
+                                                Text("Mobil: $mobPct% • PC: $deskPct%", color = TextPrimary, fontSize = 11.sp)
+                                            }
+                                        }
+                                        val plats = lm.platformsToday ?: emptyList()
+                                        if (plats.isNotEmpty()) {
+                                            val platLine = plats.take(4).joinToString(" • ") { "${it.host}: ${it.ips}" }
+                                            Text(platLine, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
+
+                                // 4. 7-DAY STREAM & REAL HUMANS BREAKDOWN TABLE
+                                val d7 = (lm.daily7d ?: emptyList()).reversed()
+                                if (d7.isNotEmpty()) {
+                                    item {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .staggeredAppear(6)
+                                                .liquidGlass(RoundedCornerShape(24.dp), tint = AccentCyan)
+                                                .padding(16.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text("7 kunlik Odamlar va Stream (GB)", color = TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
+                                                Text("${lm.totalStreamGb7d} GB", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                            d7.forEach { day ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .background(Color.White.copy(alpha = 0.045f))
+                                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(day.date.takeLast(5), color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                                    Text("${day.humans} odam", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                                    Text("${day.streamers} video", color = AccentEmerald, fontSize = 11.5.sp)
+                                                    Text("${day.streamGb} GB", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 

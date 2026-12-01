@@ -124,9 +124,76 @@ data class TopAnimeItem(
     fun displayName(): String = title?.takeIf { it.isNotBlank() } ?: nom?.takeIf { it.isNotBlank() } ?: "Anime #$id"
 }
 
+data class WatchingNowItem(
+    val slug: String = "",
+    val title: String = "",
+    val viewers: Int = 0
+)
+
+data class StreamDaily7dItem(
+    val date: String = "",
+    @SerializedName("total_ips") val totalIps: Int = 0,
+    val humans: Int = 0,
+    val bots: Int = 0,
+    val streamers: Int = 0,
+    @SerializedName("stream_gb") val streamGb: Float = 0f,
+    @SerializedName("err_502") val err502: Int = 0
+)
+
+data class StreamEngineHealth(
+    val online: Boolean = false,
+    val version: String? = "go-gotd",
+    @SerializedName("online_bots") val onlineBots: Int = 0,
+    @SerializedName("total_bots") val totalBots: Int = 15,
+    @SerializedName("active_streams") val activeStreams: Int = 0,
+    @SerializedName("heap_mb") val heapMb: Float = 0f,
+    @SerializedName("served_gb") val servedGb: Float = 0f,
+    @SerializedName("total_requests") val totalRequests: Int = 0,
+    @SerializedName("uptime_sec") val uptimeSec: Long = 0
+)
+
+data class DiskInfo(
+    @SerializedName("used_gb") val usedGb: Float = 0f,
+    @SerializedName("total_gb") val totalGb: Float = 20f,
+    @SerializedName("used_pct") val usedPct: Float = 0f
+)
+
+data class PlatformTodayItem(
+    val host: String = "",
+    val ips: Int = 0,
+    val actions: Int = 0
+)
+
+data class LiveMetricsData(
+    @SerializedName("online_5m") val online5m: Int = 0,
+    @SerializedName("streaming_5m") val streaming5m: Int = 0,
+    @SerializedName("online_15m") val online15m: Int = 0,
+    @SerializedName("streaming_15m") val streaming15m: Int = 0,
+    @SerializedName("online_1h") val online1h: Int = 0,
+    @SerializedName("streaming_1h") val streaming1h: Int = 0,
+    @SerializedName("stream_gb_1h") val streamGb1h: Float = 0f,
+    @SerializedName("today_humans") val todayHumans: Int = 0,
+    @SerializedName("today_bots") val todayBots: Int = 0,
+    @SerializedName("today_total_ips") val todayTotalIps: Int = 0,
+    @SerializedName("today_streamers") val todayStreamers: Int = 0,
+    @SerializedName("today_stream_gb") val todayStreamGb: Float = 0f,
+    @SerializedName("errors_502_today") val errors502Today: Int = 0,
+    @SerializedName("yesterday_humans") val yesterdayHumans: Int = 0,
+    @SerializedName("yesterday_streamers") val yesterdayStreamers: Int = 0,
+    @SerializedName("yesterday_stream_gb") val yesterdayStreamGb: Float = 0f,
+    @SerializedName("total_stream_gb_7d") val totalStreamGb7d: Float = 0f,
+    @SerializedName("watching_now") val watchingNow: List<WatchingNowItem>? = null,
+    @SerializedName("daily_7d") val daily7d: List<StreamDaily7dItem>? = null,
+    @SerializedName("stream_engine") val streamEngine: StreamEngineHealth? = null,
+    val disk: DiskInfo? = null,
+    @SerializedName("platforms_today") val platformsToday: List<PlatformTodayItem>? = null,
+    @SerializedName("updated_at") val updatedAt: String? = ""
+)
+
 data class AdminDashboardData(
     val overview: AdminOverview? = null,
     val system: AdminSystemInfo? = null,
+    @SerializedName("live_metrics") val liveMetrics: LiveMetricsData? = null,
     @SerializedName("daily_analytics") val dailyAnalytics: DailyAnalyticsData? = null,
     @SerializedName("top_anime") val topAnime: List<TopAnimeItem>? = null,
     @SerializedName("recent_anime") val recentAnime: List<TopAnimeItem>? = null
