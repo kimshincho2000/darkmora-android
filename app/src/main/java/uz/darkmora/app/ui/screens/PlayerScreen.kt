@@ -219,6 +219,8 @@ fun PlayerScreen(
     var bufferedPosition by remember { mutableLongStateOf(0L) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var retryKey by remember { mutableIntStateOf(0) }
+    var autoRetryCount by remember { mutableIntStateOf(0) }
+    var lastAutoRetryAt by remember { mutableStateOf(0L) }
 
     // Hardware Volume State (synced with top-right Volume Capsule)
     val maxStreamVol = remember { max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)) }
@@ -444,6 +446,24 @@ fun PlayerScreen(
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    // Network errors (2xxx): reconnect by itself, up to 3 times a minute,
+                    // continuing from the current position.
+                    val now = System.currentTimeMillis()
+                    if (now - lastAutoRetryAt > 60_000L) autoRetryCount = 0
+                    if (error.errorCode in 2000..2999 && autoRetryCount < 3) {
+                        autoRetryCount++
+                        lastAutoRetryAt = now
+                        isBuffering = true
+                        val failedUrl = currentVideoUrl
+                        val player = this@apply
+                        scope.launch {
+                            delay(1000L * autoRetryCount)
+                            if (currentVideoUrl == failedUrl && player.playbackState == Player.STATE_IDLE) {
+                                player.prepare()
+                            }
+                        }
+                        return
+                    }
                     isBuffering = false
                     errorMessage = "Video oqimini yuklashda xatolik (${error.errorCodeName}). Qayta urinib ko'ring."
                     scope.launch {
