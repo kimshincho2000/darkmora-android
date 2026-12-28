@@ -67,7 +67,7 @@ func TestWindowEnd(t *testing.T) {
 	if !openEnded("bytes=5-") || openEnded("bytes=5-9") || openEnded("bytes=-5") || openEnded("") {
 		t.Fatal("openEnded")
 	}
-	if isChromium(chromeUA+" DarkMora/2.4") || !isChromium(chromeUA) {
+	if isChromium(chromeUA+" DarkMora/2.4") || !isChromium(chromeUA) || !isChromium("Mozilla/5.0 (Linux; Android 15; K) Telegram-Android/1.8.6 (Xiaomi)") {
 		t.Fatal("isChromium")
 	}
 }

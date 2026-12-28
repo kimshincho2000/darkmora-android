@@ -145,7 +145,11 @@ func openEnded(hdr string) bool {
 // isChromium is true for browsers known to continue after a shortened 206. The native app
 // uses a Chrome-like agent but reads a short 206 as end of file, so it is excluded.
 func isChromium(ua string) bool {
-	return strings.Contains(ua, "Chrome/") && !strings.Contains(ua, "DarkMora/")
+	if strings.Contains(ua, "DarkMora/") {
+		return false
+	}
+	// Telegram's in-app browser is a Chromium WebView that leaves "Chrome/" out of its agent.
+	return strings.Contains(ua, "Chrome/") || strings.Contains(ua, "Telegram-Android/")
 }
 
 // pacer sends a burst at full speed and then holds a steady rate, so data that the viewer
