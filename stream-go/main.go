@@ -45,7 +45,7 @@ const (
 	blockFetchTimeout    = 30 * time.Second // whole block, all failover attempts
 	noAccessCooldown     = 10 * time.Minute
 	hotMaxFileBytes      = 450 * 1024 * 1024
-	hotViewerThreshold   = 3
+	hotViewerThreshold   = 4
 	maxRangeWindow       = 8 * 1024 * 1024
 	seekRangeWindow      = 6 * 1024 * 1024
 	msgCacheTTL          = 6 * time.Hour
@@ -946,9 +946,10 @@ func cleanSHMLocked(need int64) {
 	if total+need <= maxShmBytes {
 		return
 	}
-	sort.Slice(blks, func(i, j int) bool { return blks[i].mtime.Before(blks[j].mtime) })
-	sort.Slice(hts, func(i, j int) bool { return hts[i].mtime.Before(hts[j].mtime) })
+	// Plain LRU: heads and tails matter only while a session starts, so they must not
+	// outlive the blocks that jumping readers keep coming back to.
 	all := append(blks, hts...)
+	sort.Slice(all, func(i, j int) bool { return all[i].mtime.Before(all[j].mtime) })
 	target := total - (maxShmBytes * 72 / 100)
 	var freed int64
 	for _, fe := range all {
@@ -1720,7 +1721,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":         "ok",
 		"engine":         "go-gotd",
-		"version":        "1.5.2",
+		"version":        "1.5.3",
 		"uptime":         int(time.Since(startTime).Seconds()),
 		"go_heap_mb":     float64(mem.HeapAlloc) / (1024 * 1024),
 		"go_sys_mb":      float64(mem.Sys) / (1024 * 1024),
