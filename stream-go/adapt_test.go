@@ -20,8 +20,8 @@ func TestSequentialWindowGrows(t *testing.T) {
 	now := time.Now()
 	pos, total := int64(0), int64(400<<20)
 	for i, want := range []int64{1 << 20, 2 << 20, 4 << 20, 6 << 20, 6 << 20} {
-		win := nextWindow("seq", pos, now)
-		if win != want {
+		win, jumpy := nextWindow("seq", pos, now)
+		if win != want || jumpy {
 			t.Fatalf("step %d: %d want %d", i, win, want)
 		}
 		end := windowEnd(pos, win, total)
@@ -41,7 +41,8 @@ func TestInterleavedReaderWastesLittle(t *testing.T) {
 		if i%2 == 1 {
 			p, step = &video, 420_000
 		}
-		end := windowEnd(*p, nextWindow("jump", *p, now), total)
+		win, _ := nextWindow("jump", *p, now)
+		end := windowEnd(*p, win, total)
 		noteWindowEnd("jump", *p, end+1)
 		n := min(step, end+1-*p)
 		used += n

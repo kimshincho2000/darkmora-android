@@ -25,6 +25,7 @@ const (
 	adaptSlack      = 64 * 1024
 
 	paceBytesPerSec = 2_500_000 // about 5x the bitrate of a typical episode
+	paceJumpRate    = 1_250_000 // for readers that keep dropping responses
 	paceBurst       = 6 * 1024 * 1024
 	dlBytesPerSec   = 8_000_000
 	dlBurst         = 16 * 1024 * 1024
@@ -48,8 +49,9 @@ var (
 	statPacedMs   atomic.Int64
 )
 
-// nextWindow returns how much to send for a read starting at `start`.
-func nextWindow(key string, start int64, now time.Time) int64 {
+// nextWindow returns how much to send for a read starting at `start`, and whether the
+// client dropped most of its previous response at this position.
+func nextWindow(key string, start int64, now time.Time) (win int64, jumpy bool) {
 	adaptMu.Lock()
 	defer adaptMu.Unlock()
 
@@ -83,13 +85,13 @@ func nextWindow(key string, start int64, now time.Time) int64 {
 		}
 	}
 
-	win := int64(adaptInitWindow)
+	win = adaptInitWindow
 	if best >= 0 {
 		h := c.heads[best]
 		if start >= h.end-adaptSlack {
 			win = min(h.win*2, adaptMaxWindow)
 		} else {
-			win = min(max((start-h.start)*2, adaptMinWindow), adaptMaxWindow)
+			win, jumpy = min(max((start-h.start)*2, adaptMinWindow), adaptMaxWindow), true
 			if win < h.win {
 				statWinShrunk.Add(1)
 			}
@@ -104,7 +106,7 @@ func nextWindow(key string, start int64, now time.Time) int64 {
 	default:
 		c.heads[oldest] = nh
 	}
-	return win
+	return win, jumpy
 }
 
 // noteWindowEnd records the end really sent, after alignment or clamping to the file end.
@@ -212,7 +214,7 @@ func openBlock(path string) *os.File {
 	if err != nil {
 		return nil
 	}
-	if fi, err := f.Stat(); err == nil && time.Since(fi.ModTime()) > 10*time.Second {
+	if fi, err := f.Stat(); err == nil && time.Since(fi.ModTime()) > 3*time.Second {
 		now := time.Now()
 		_ = os.Chtimes(path, now, now)
 	}

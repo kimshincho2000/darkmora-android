@@ -1492,15 +1492,20 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	// Only Chromium gets shortened ranges; other players get what they asked for, paced.
 	start, end := parseRange(rangeHdr, totalSize, isDownload || (open && strings.Contains(ua, "DarkMora/")))
 	pace := &pacer{burst: paceBurst, rate: paceBytesPerSec}
+	jumpy := false
 	if isDownload {
 		pace = &pacer{burst: dlBurst, rate: dlBytesPerSec}
 	} else if hasRange && r.Method == http.MethodGet {
 		key := clientIP + "|" + strconv.Itoa(msgID) + "|" + ua
-		win := nextWindow(key, start, time.Now())
+		var win int64
+		win, jumpy = nextWindow(key, start, time.Now())
 		if open && isChromium(ua) {
 			end = windowEnd(start, win, totalSize)
 		} else {
 			pace.burst = max(win, adaptInitWindow)
+			if jumpy {
+				pace.burst, pace.rate = win, paceJumpRate
+			}
 		}
 		noteWindowEnd(key, start, min(end+1, start+max(win, adaptInitWindow)+chunkAlign))
 	}
@@ -1594,8 +1599,9 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Aligned 1MB blocks, two in flight, delivered in order. Whole blocks are cached so a
-	// reader that jumps back a moment later does not hit Telegram again.
+	// 2. Aligned 1MB blocks, two in flight, delivered in order. Blocks this request uses only
+	// partly are cached, because the reader comes back for the rest; fully sent ones are not,
+	// so they do not push the useful blocks out of SHM.
 	type blockResult struct {
 		data []byte // nil when the block is already in SHM
 		err  error
@@ -1609,6 +1615,10 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	jobs := make(chan *blockJob, 1)
 	first, last := pos/chunkAlign*chunkAlign, pos+needed
+	from := pos
+	cacheBlk := func(off int64) bool {
+		return !isDownload && (jumpy || off < from || off+chunkAlign > last)
+	}
 	go func() {
 		defer close(jobs)
 		for off := first; off < last; off += chunkAlign {
@@ -1623,7 +1633,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 					j.result <- blockResult{}
 					return
 				}
-				data, err := fetchBlockSingleflight(ctx, msgID, j.off, chunkSize, !isDownload)
+				data, err := fetchBlockSingleflight(ctx, msgID, j.off, chunkSize, cacheBlk(j.off))
 				j.result <- blockResult{data: data, err: err}
 			}()
 		}
@@ -1650,7 +1660,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			res.data, res.err = fetchBlockSingleflight(ctx, msgID, job.off, chunkSize, !isDownload)
+			res.data, res.err = fetchBlockSingleflight(ctx, msgID, job.off, chunkSize, cacheBlk(job.off))
 		}
 		if res.err != nil || skip < 0 || skip+take > int64(len(res.data)) {
 			if ctx.Err() == nil {
@@ -1710,7 +1720,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":         "ok",
 		"engine":         "go-gotd",
-		"version":        "1.5",
+		"version":        "1.5.1",
 		"uptime":         int(time.Since(startTime).Seconds()),
 		"go_heap_mb":     float64(mem.HeapAlloc) / (1024 * 1024),
 		"go_sys_mb":      float64(mem.Sys) / (1024 * 1024),
