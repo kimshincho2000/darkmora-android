@@ -123,7 +123,18 @@ func TestHandlerBytes(t *testing.T) {
 	os.WriteFile(filepath.Join(shmDir, "tail_72.bin"), data[len(data)-tailCacheSize:], 0644)
 	metaCache[72] = mediaMeta{size: int64(len(data)), mime: "video/mp4", ts: time.Now()}
 	srv := httptest.NewServer(http.HandlerFunc(handleStream))
-	defer srv.Close()
+	defer func() {
+		srv.Close()
+		for { // background prefetch still reads shmDir
+			prefetchMu.Lock()
+			n := len(activePrefetch)
+			prefetchMu.Unlock()
+			if n == 0 {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
 	for _, id := range []int{71, 72} {
 		u := fmt.Sprintf("%s/stream/%d", srv.URL, id)
 		if !bytes.Equal(readAll(t, u, chromeUA, len(data)), data) {
