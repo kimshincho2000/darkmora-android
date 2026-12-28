@@ -1720,7 +1720,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":         "ok",
 		"engine":         "go-gotd",
-		"version":        "1.5.1",
+		"version":        "1.5.2",
 		"uptime":         int(time.Since(startTime).Seconds()),
 		"go_heap_mb":     float64(mem.HeapAlloc) / (1024 * 1024),
 		"go_sys_mb":      float64(mem.Sys) / (1024 * 1024),

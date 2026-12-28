@@ -49,7 +49,7 @@ func TestInterleavedReaderWastesLittle(t *testing.T) {
 		sent += end + 1 - *p
 		*p += n
 	}
-	if r := float64(sent) / float64(used); r > 4 {
+	if r := float64(sent) / float64(used); r > 2.6 {
 		t.Fatalf("overhead x%.1f", r)
 	} else {
 		t.Logf("overhead x%.2f (fixed 6MB window: x%.1f)", r, float64(200*6<<20)/float64(used))
@@ -61,7 +61,7 @@ func TestWindowEnd(t *testing.T) {
 	if e := windowEnd(99<<20, 256<<10, total); e != total-1 {
 		t.Fatal("tail read must run to the end", e)
 	}
-	if e := windowEnd(300<<10, 256<<10, total); (e+1)%(256<<10) != 0 || e < 556<<10-1 {
+	if e := windowEnd(300<<10, 256<<10, total); (e+1)%(64<<10) != 0 || e < 556<<10-1 {
 		t.Fatal(e)
 	}
 	if !openEnded("bytes=5-") || openEnded("bytes=5-9") || openEnded("bytes=-5") || openEnded("") {

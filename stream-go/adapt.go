@@ -16,7 +16,7 @@ import (
 // waste. The window now follows what the client really consumed: it doubles while reading
 // is sequential and shrinks to about twice the used part when the client jumps away.
 const (
-	adaptMinWindow  = 256 * 1024
+	adaptMinWindow  = 128 * 1024
 	adaptInitWindow = 1024 * 1024
 	adaptMaxWindow  = 6 * 1024 * 1024
 	adaptHeadTTL    = 3 * time.Minute
@@ -128,7 +128,7 @@ func windowEnd(start, win, total int64) int64 {
 	if total-start <= win+tailCacheSize {
 		return total - 1
 	}
-	align := int64(seekFirstChunk)
+	align := int64(adaptSlack)
 	if win >= chunkAlign {
 		align = chunkAlign
 	}
