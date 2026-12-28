@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -30,19 +29,23 @@ import (
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 const (
-	internalStreamSecret = "darkmora_turbo_internal_secret_2026"
 	chunkSize            = 1024 * 1024 // 1MB sustained
 	chunkAlign           = 1024 * 1024 // 1MB singleflight/SHM alignment
 	seekFirstChunk       = 256 * 1024  // 256KB instant seek first burst
 	headCacheSize        = 4 * 1024 * 1024
 	tailCacheSize        = 2 * 1024 * 1024
-	maxShmBytes          = 155 * 1024 * 1024
-	maxHotSSDBytes       = 3 * 1024 * 1024 * 1024 // 3GB LRU SSD cache
+	maxShmBytes          = 180 * 1024 * 1024 // /dev/shm is 256MB
+	maxHotSSDBytes       = 8 * 1024 * 1024 * 1024 // 8GB LRU SSD cache (hosting quota is 30GB)
+	minFreeDiskBytes     = 15 * 1024 * 1024 * 1024 // always leave this much disk free
+	ssdProtectWindow     = 3 * time.Hour // recently requested files are evicted last
+	blockFetchTimeout    = 30 * time.Second // whole block, all failover attempts
+	noAccessCooldown     = 10 * time.Minute
 	hotMaxFileBytes      = 450 * 1024 * 1024
-	hotViewerThreshold   = 2
+	hotViewerThreshold   = 3
 	maxRangeWindow       = 8 * 1024 * 1024
 	seekRangeWindow      = 6 * 1024 * 1024
 	msgCacheTTL          = 6 * time.Hour
@@ -90,8 +93,6 @@ var (
 	// Global concurrency & memory bounds
 	globalFetchSem  = make(chan struct{}, 16)
 	shmWriteCh      = make(chan shmWriteJob, 8)
-	headWriteMu     sync.Mutex
-	activeHeadWrite = make(map[int]bool)
 
 	hotMu           sync.Mutex
 	hotViewers      = make(map[int]map[string]time.Time)
@@ -154,6 +155,9 @@ type BotWorker struct {
 	errorCount    atomic.Int64
 	avgChunkNs    atomic.Int64
 	cooldownUntil atomic.Int64
+	docOK         atomic.Int64
+	docMiss       atomic.Int64
+	dcFails       atomic.Int64
 
 	chanMu        sync.RWMutex
 	inputChannel  *tg.InputChannel
@@ -339,9 +343,11 @@ func (w *BotWorker) getDoc(ctx context.Context, channelID int64, msgID int, forc
 		}
 		w.docCache[msgID] = cachedDoc{doc: doc, ts: time.Now()}
 		w.docMu.Unlock()
+		w.docOK.Add(1)
+		w.docMiss.Store(0)
 		return doc, nil
 	}
-	return nil, errors.New("document not found")
+	return nil, errDocNotFound
 }
 
 func (w *BotWorker) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
@@ -361,6 +367,24 @@ func (w *BotWorker) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) 
 	w.dcClients[dcID] = c
 	w.dcClosers[dcID] = func() { _ = inv.Close() }
 	return c, nil
+}
+
+// resetDC drops a broken DC connection. It only acts if `used` is still the current
+// client, and closes it late so other viewers' in-flight requests can finish.
+func (w *BotWorker) resetDC(dcID int, used *tg.Client) {
+	if dcID == 0 || dcID == w.homeDC || used == nil {
+		return
+	}
+	w.dcMu.Lock()
+	defer w.dcMu.Unlock()
+	if w.dcClients[dcID] != used {
+		return
+	}
+	if cl, ok := w.dcClosers[dcID]; ok {
+		time.AfterFunc(2*chunkFetchTimeout, cl)
+		delete(w.dcClosers, dcID)
+	}
+	delete(w.dcClients, dcID)
 }
 
 func (w *BotWorker) fetchChunk(ctx context.Context, doc *tg.Document, offset int64, limit int) ([]byte, error) {
@@ -385,8 +409,15 @@ func (w *BotWorker) fetchChunk(ctx context.Context, doc *tg.Document, offset int
 		Limit:  limit,
 	})
 	if err != nil {
+		// Each reconnect costs an auth export, which Telegram rate-limits for minutes,
+		// so only do it when the connection keeps failing.
+		if isTransportError(err) && w.dcFails.Add(1) >= 3 {
+			w.dcFails.Store(0)
+			w.resetDC(doc.DCID, api)
+		}
 		return nil, err
 	}
+	w.dcFails.Store(0)
 	w.recordLatency(time.Since(t0))
 	switch v := res.(type) {
 	case *tg.UploadFile:
@@ -599,9 +630,6 @@ func verifyStreamToken(token string, animeID, qism, msgID int, ip string) bool {
 	if token == "" {
 		return false
 	}
-	if token == internalStreamSecret {
-		return true
-	}
 	subnet := clientSubnet(ip)
 	ck := fmt.Sprintf("%s:%d:%d:%d:%s", token, animeID, qism, msgID, subnet)
 	tokenCacheMu.RLock()
@@ -713,13 +741,40 @@ func getMediaMeta(ctx context.Context, msgID int) (int64, string, error) {
 				mime = "video/mp4"
 			}
 			metaMu.Lock()
+			if len(metaCache) > 5000 {
+				metaCache = make(map[int]mediaMeta)
+			}
 			metaCache[msgID] = mediaMeta{size: doc.Size, mime: mime, ts: time.Now()}
 			metaMu.Unlock()
 			return doc.Size, mime, nil
 		}
+		w.noteDocError(err)
 		excluded[w] = true
 	}
 	return 0, "", errors.New("media metadata not found")
+}
+
+// rangeUnsatisfiable reports a syntactically valid range lying outside the file (HTTP 416).
+func rangeUnsatisfiable(hdr string, total int64) bool {
+	m := rangeRegex.FindStringSubmatch(strings.TrimSpace(hdr))
+	if len(m) != 3 {
+		return false
+	}
+	if m[1] != "" {
+		start, err := strconv.ParseInt(m[1], 10, 64)
+		return err != nil || start >= total
+	}
+	if m[2] != "" {
+		suf, err := strconv.ParseInt(m[2], 10, 64)
+		return err == nil && suf == 0
+	}
+	return false
+}
+
+func writeRangeError(w http.ResponseWriter, total int64) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", total))
+	http.Error(w, "Range Not Satisfiable", http.StatusRequestedRangeNotSatisfiable)
 }
 
 func parseRange(hdr string, total int64, isDownload bool) (int64, int64) {
@@ -772,9 +827,15 @@ func parseRange(hdr string, total int64, isDownload bool) (int64, int64) {
 }
 
 func writeFileAtomic(path string, data []byte) {
+	reserveSHM(int64(len(data)))
 	tmp := path + ".tmp"
-	if os.WriteFile(tmp, data, 0644) == nil {
-		_ = os.Rename(tmp, path)
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		_ = os.Remove(tmp)
+		noteError("shm_write", err)
+		return
+	}
+	if os.Rename(tmp, path) != nil {
+		_ = os.Remove(tmp)
 	}
 }
 
@@ -786,9 +847,14 @@ func enqueueSHMWrite(path string, data []byte) {
 	}
 }
 
+// ssdFileName is unguessable, so the public /uploads URL cannot be enumerated by msg id.
+func ssdFileName(msgID int) string {
+	return fmt.Sprintf("hot_%d_%s.mp4", msgID, hmacHex(streamSecret, fmt.Sprintf("ssd:%d", msgID))[:24])
+}
+
 func findSSDCached(msgID int) string {
-	for _, pfx := range []string{"", "hot_"} {
-		p := filepath.Join(transcodedDir, fmt.Sprintf("%s%d.mp4", pfx, msgID))
+	for _, name := range []string{fmt.Sprintf("%d.mp4", msgID), ssdFileName(msgID)} {
+		p := filepath.Join(transcodedDir, name)
 		if fi, err := os.Stat(p); err == nil && fi.Size() > 1_000_000 {
 			return p
 		}
@@ -796,7 +862,48 @@ func findSSDCached(msgID int) string {
 	return ""
 }
 
+var legacyHotRegex = regexp.MustCompile(`^hot_(\d+)\.mp4$`)
+
+// prepareSSDCache removes partial files left by a restart and renames old guessable names.
+func prepareSSDCache() {
+	entries, err := os.ReadDir(transcodedDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		p := filepath.Join(transcodedDir, e.Name())
+		if strings.HasPrefix(e.Name(), "hot_") && strings.HasSuffix(e.Name(), "_tmp.mp4") {
+			_ = os.Remove(p)
+		} else if m := legacyHotRegex.FindStringSubmatch(e.Name()); m != nil {
+			id, _ := strconv.Atoi(m[1])
+			_ = os.Rename(p, filepath.Join(transcodedDir, ssdFileName(id)))
+		}
+	}
+}
+
+var (
+	shmMu   sync.Mutex
+	shmUsed int64
+)
+
+// reserveSHM accounts for an upcoming write and evicts first when it would pass the limit.
+func reserveSHM(n int64) {
+	shmMu.Lock()
+	defer shmMu.Unlock()
+	if shmUsed+n > maxShmBytes {
+		cleanSHMLocked(n)
+	}
+	shmUsed += n
+}
+
 func cleanSHMCache() {
+	shmMu.Lock()
+	defer shmMu.Unlock()
+	cleanSHMLocked(0)
+}
+
+// cleanSHMLocked recounts the cache and evicts oldest blocks until `need` more bytes fit.
+func cleanSHMLocked(need int64) {
 	entries, err := os.ReadDir(shmDir)
 	if err != nil {
 		return
@@ -815,15 +922,19 @@ func cleanSHMCache() {
 		}
 		name := e.Name()
 		p := filepath.Join(shmDir, name)
-		if strings.HasSuffix(name, ".tmp") || strings.HasPrefix(name, "mid_") {
-			_ = os.Remove(p)
-			continue
-		}
 		fi, err := e.Info()
 		if err != nil {
 			continue
 		}
-		fe := fEntry{path: p, size: fi.Size(), mtime: fi.ModTime(), isBlk: strings.HasPrefix(name, "blk_")}
+		if strings.HasPrefix(name, "mid_") || (strings.HasSuffix(name, ".tmp") && time.Since(fi.ModTime()) > time.Minute) {
+			_ = os.Remove(p)
+			continue
+		}
+		if strings.HasSuffix(name, ".tmp") {
+			total += fi.Size()
+			continue
+		}
+		fe := fEntry{path: p, size: fi.Size(), mtime: fi.ModTime(), isBlk: strings.Contains(name, "blk_")}
 		total += fe.size
 		if fe.isBlk {
 			blks = append(blks, fe)
@@ -831,7 +942,8 @@ func cleanSHMCache() {
 			hts = append(hts, fe)
 		}
 	}
-	if total <= maxShmBytes {
+	shmUsed = total
+	if total+need <= maxShmBytes {
 		return
 	}
 	sort.Slice(blks, func(i, j int) bool { return blks[i].mtime.Before(blks[j].mtime) })
@@ -847,6 +959,15 @@ func cleanSHMCache() {
 			freed += fe.size
 		}
 	}
+	shmUsed = total - freed
+}
+
+func freeDiskBytes(dir string) int64 {
+	var st syscall.Statfs_t
+	if syscall.Statfs(dir, &st) != nil {
+		return 1 << 62
+	}
+	return int64(st.Bavail) * int64(st.Bsize)
 }
 
 func cleanSSDCache() {
@@ -873,15 +994,26 @@ func cleanSSDCache() {
 		files = append(files, fEntry{path: p, size: fi.Size(), mtime: fi.ModTime()})
 		total += fi.Size()
 	}
-	if total <= maxHotSSDBytes {
+	var target int64
+	if total > maxHotSSDBytes {
+		target = total - (maxHotSSDBytes * 90 / 100)
+	}
+	if free := freeDiskBytes(transcodedDir); free < minFreeDiskBytes {
+		target = max(target, minFreeDiskBytes-free)
+	}
+	if target <= 0 {
 		return
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mtime.Before(files[j].mtime) })
-	target := total - (maxHotSSDBytes * 80 / 100)
 	var freed int64
 	for _, fe := range files {
 		if freed >= target {
 			break
+		}
+		// Someone may still be watching this one: keep it unless far over the limit.
+		if time.Since(fe.mtime) < ssdProtectWindow && total-freed < maxHotSSDBytes*5/4 &&
+			freeDiskBytes(transcodedDir) > minFreeDiskBytes/2 {
+			continue
 		}
 		if os.Remove(fe.path) == nil {
 			freed += fe.size
@@ -903,6 +1035,7 @@ func prefetchPart(msgID int, offset, length int64, outPath string) {
 
 	aligned := (offset / chunkAlign) * chunkAlign
 	skip := offset - aligned
+	reserveSHM(length)
 	tmp := outPath + ".tmp"
 	f, err := os.Create(tmp)
 	if err != nil {
@@ -911,7 +1044,7 @@ func prefetchPart(msgID int, offset, length int64, outPath string) {
 	var written int64
 	remSkip := skip
 	for cur := aligned; written < length; cur += chunkSize {
-		b, err := fetchBlockSingleflight(ctx, msgID, cur, chunkSize, false)
+		b, err := fetchBlockSingleflight(ctx, msgID, cur, chunkSize, true)
 		if err != nil || len(b) == 0 {
 			f.Close()
 			_ = os.Remove(tmp)
@@ -1019,8 +1152,8 @@ func trackHotEpisode(msgID int, clientIP string, totalSize int64, mimeType strin
 		if findSSDCached(msgID) != "" {
 			return
 		}
-		dst := filepath.Join(transcodedDir, fmt.Sprintf("hot_%d.mp4", msgID))
-		tmp := filepath.Join(transcodedDir, fmt.Sprintf("hot_%d_tmp.mp4", msgID))
+		dst := filepath.Join(transcodedDir, ssdFileName(msgID))
+		tmp := filepath.Join(transcodedDir, strings.TrimSuffix(ssdFileName(msgID), ".mp4")+"_tmp.mp4")
 		f, err := os.Create(tmp)
 		if err != nil {
 			return
@@ -1044,7 +1177,7 @@ func trackHotEpisode(msgID int, clientIP string, totalSize int64, mimeType strin
 			written += int64(n)
 		}
 		f.Close()
-		if written >= int64(float64(totalSize)*0.99) {
+		if written == totalSize {
 			_ = os.Rename(tmp, dst)
 			log.Printf("Hot-SSD cached msg %d (%dMB)", msgID, written/(1024*1024))
 			cleanSSDCache()
@@ -1052,6 +1185,101 @@ func trackHotEpisode(msgID int, clientIP string, totalSize int64, mimeType strin
 			_ = os.Remove(tmp)
 		}
 	}()
+}
+
+var errDocNotFound = errors.New("document not found")
+
+// isTransportError is true when the connection itself is suspect, not when Telegram
+// answered with an RPC error or the caller went away.
+func isTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	_, isRPC := tgerr.As(err)
+	return !isRPC
+}
+
+// errorCooldown honours the wait Telegram asks for on FLOOD_WAIT / FLOOD_PREMIUM_WAIT.
+func errorCooldown(err error) time.Duration {
+	if e, ok := tgerr.As(err); ok && strings.HasPrefix(e.Type, "FLOOD") {
+		return time.Duration(min(max(e.Argument, 1), 3600)+1) * time.Second
+	}
+	return 2 * time.Second
+}
+
+func (w *BotWorker) setCooldown(d time.Duration) {
+	until := time.Now().Add(d).Unix()
+	for {
+		cur := w.cooldownUntil.Load()
+		if cur >= until || w.cooldownUntil.CompareAndSwap(cur, until) {
+			return
+		}
+	}
+}
+
+// noteDocError rests a bot that cannot read the storage channel, so an idle broken
+// bot is not picked first for every request.
+func (w *BotWorker) noteDocError(err error) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	noteError("doc bot#"+strconv.Itoa(w.idx), err)
+	if errors.Is(err, errDocNotFound) {
+		if w.docMiss.Add(1) >= 3 && w.docOK.Load() == 0 {
+			w.setCooldown(noAccessCooldown)
+		}
+		return
+	}
+	if tgerr.Is(err, "CHANNEL_INVALID", "CHANNEL_PRIVATE", "USER_BANNED_IN_CHANNEL", "CHAT_ADMIN_REQUIRED") {
+		w.setCooldown(noAccessCooldown)
+		return
+	}
+	w.setCooldown(errorCooldown(err))
+}
+
+var (
+	errKindMu  sync.Mutex
+	errKinds   = make(map[string]int64)
+	errLastLog = make(map[string]time.Time)
+)
+
+// noteError counts failures by kind for /health and logs each kind at most once a minute.
+func noteError(where string, err error) {
+	if err == nil {
+		return
+	}
+	kind := "other"
+	if e, ok := tgerr.As(err); ok {
+		kind = e.Type
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		kind = "timeout"
+	} else if errors.Is(err, context.Canceled) {
+		kind = "canceled"
+	} else if errors.Is(err, errDocNotFound) {
+		kind = "doc_not_found"
+	}
+	key := where + ":" + kind
+	errKindMu.Lock()
+	errKinds[key]++
+	n := errKinds[key]
+	show := time.Since(errLastLog[key]) > time.Minute
+	if show {
+		errLastLog[key] = time.Now()
+	}
+	errKindMu.Unlock()
+	if show {
+		log.Printf("[error] %s (total %d): %v", key, n, err)
+	}
+}
+
+func errorKindsSnapshot() map[string]int64 {
+	errKindMu.Lock()
+	defer errKindMu.Unlock()
+	out := make(map[string]int64, len(errKinds))
+	for k, v := range errKinds {
+		out[k] = v
+	}
+	return out
 }
 
 // Singleflight 1MB block fetcher (or fast 256KB seek burst without SHM pollution)
@@ -1087,6 +1315,10 @@ func fetchBlockSingleflight(ctx context.Context, msgID int, alignedOffset int64,
 		inflightMu.Unlock()
 	}()
 
+	// The block is shared: finish it even if the viewer who started it leaves.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), blockFetchTimeout)
+	defer cancel()
+
 	select {
 	case globalFetchSem <- struct{}{}:
 		defer func() { <-globalFetchSem }()
@@ -1099,13 +1331,15 @@ func fetchBlockSingleflight(ctx context.Context, msgID int, alignedOffset int64,
 	excluded := make(map[*BotWorker]bool)
 	var lastErr error
 
-	for attempt := 0; attempt < 4; attempt++ {
+	refreshed := false
+	for attempt := 0; attempt < 5; attempt++ {
 		w := pool.getBestWorker(excluded, msgID)
 		if w == nil {
 			break
 		}
-		doc, err := w.getDoc(ctx, cid, msgID, attempt > 0)
+		doc, err := w.getDoc(ctx, cid, msgID, false)
 		if err != nil || doc == nil {
+			w.noteDocError(err)
 			excluded[w] = true
 			lastErr = err
 			continue
@@ -1124,9 +1358,18 @@ func fetchBlockSingleflight(ctx context.Context, msgID int, alignedOffset int64,
 		}
 		w.errorCount.Add(1)
 		statFailovers.Add(1)
-		w.cooldownUntil.Store(time.Now().Add(2 * time.Second).Unix())
-		excluded[w] = true
 		lastErr = err
+		noteError("chunk", err)
+		if tgerr.Is(err, "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID", "FILE_REFERENCE_EMPTY") && !refreshed {
+			// Stale reference: refetch the message on the same bot instead of failing over.
+			refreshed = true
+			w.docMu.Lock()
+			delete(w.docCache, msgID)
+			w.docMu.Unlock()
+			continue
+		}
+		w.setCooldown(errorCooldown(err))
+		excluded[w] = true
 	}
 	if lastErr == nil {
 		lastErr = errors.New("all workers failed")
@@ -1199,6 +1442,8 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 0. Direct SSD Cached File
+	var ssdFile *os.File
+	var ssdSize int64
 	if ssd := findSSDCached(msgID); ssd != "" {
 		statHitSSD.Add(1)
 		now := time.Now()
@@ -1209,15 +1454,19 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, `{"ok":true,"cached":"ssd","msg_id":%d}`, msgID)
 			return
 		}
-		if !isDownload {
-			http.Redirect(w, r, "/uploads/transcoded/"+filepath.Base(ssd), http.StatusFound)
-			return
+		if f, err := os.Open(ssd); err == nil {
+			defer f.Close()
+			if fi, err := f.Stat(); err == nil {
+				ssdFile, ssdSize = f, fi.Size()
+			}
 		}
-		http.ServeFile(w, r, ssd)
-		return
 	}
 
-	totalSize, mimeType, err := getMediaMeta(r.Context(), msgID)
+	totalSize, mimeType := ssdSize, "video/mp4"
+	var err error
+	if ssdFile == nil {
+		totalSize, mimeType, err = getMediaMeta(r.Context(), msgID)
+	}
 	if err != nil || totalSize <= 0 {
 		statErrors.Add(1)
 		http.Error(w, "Video fayl topilmadi", http.StatusNotFound)
@@ -1232,15 +1481,40 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !isDownload && r.Method == http.MethodGet {
-		trackHotEpisode(msgID, clientIP, totalSize, mimeType)
-	}
-	ensureTailHeadCached(msgID, totalSize, r.Method == http.MethodHead)
-
 	rangeHdr := r.Header.Get("Range")
 	hasRange := rangeHdr != ""
-	start, end := parseRange(rangeHdr, totalSize, isDownload)
+	if hasRange && rangeUnsatisfiable(rangeHdr, totalSize) {
+		writeRangeError(w, totalSize)
+		return
+	}
+	ua := r.UserAgent()
+	open := hasRange && openEnded(rangeHdr)
+	// Only Chromium gets shortened ranges; other players get what they asked for, paced.
+	start, end := parseRange(rangeHdr, totalSize, isDownload || (open && strings.Contains(ua, "DarkMora/")))
+	pace := &pacer{burst: paceBurst, rate: paceBytesPerSec}
+	if isDownload {
+		pace = &pacer{burst: dlBurst, rate: dlBytesPerSec}
+	} else if hasRange && r.Method == http.MethodGet {
+		key := clientIP + "|" + strconv.Itoa(msgID) + "|" + ua
+		win := nextWindow(key, start, time.Now())
+		if open && isChromium(ua) {
+			end = windowEnd(start, win, totalSize)
+		} else {
+			pace.burst = max(win, adaptInitWindow)
+		}
+		noteWindowEnd(key, start, min(end+1, start+max(win, adaptInitWindow)+chunkAlign))
+	}
 	contentLen := end - start + 1
+
+	if ssdFile == nil {
+		if !isDownload && r.Method == http.MethodGet {
+			trackHotEpisode(msgID, clientIP, totalSize, mimeType)
+		}
+		// Only when a session starts: a jumping reader must not re-download the tail.
+		if start < chunkAlign || r.Method == http.MethodHead {
+			ensureTailHeadCached(msgID, totalSize, r.Method == http.MethodHead)
+		}
+	}
 
 	ct := mimeType
 	if !strings.HasPrefix(ct, "video/") {
@@ -1251,9 +1525,8 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "Range")
-	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Stream-Engine", "DarkMora-Go-v1.0")
+	w.Header().Set("X-Stream-Engine", "DarkMora-Go-v1.5")
 
 	if isDownload {
 		safe := safeNameRegex.ReplaceAllString(name, "_")
@@ -1276,187 +1549,128 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
 	flusher, _ := w.(http.Flusher)
-	pos := start
-	needed := contentLen
+	pos, needed := start, contentLen
 
-	// 1. SHM HEAD cache
-	headPath := filepath.Join(shmDir, fmt.Sprintf("head_%d.bin", msgID))
-	if pos < headCacheSize {
-		if f, err := os.Open(headPath); err == nil {
-			if fi, err := f.Stat(); err == nil && fi.Size() > pos {
-				toRead := min(fi.Size()-pos, needed)
-				if _, err := f.Seek(pos, io.SeekStart); err == nil {
-					if n, err := io.CopyN(w, f, toRead); err == nil && n > 0 {
-						pos += n
-						needed -= n
-						statHitHead.Add(1)
-						statBytes.Add(n)
-						if flusher != nil {
-							flusher.Flush()
-						}
-					}
-				}
-			}
-			f.Close()
-		}
+	if ssdFile != nil {
+		_, _ = copyFilePart(ctx, w, ssdFile, pos, needed, pace)
+		return
 	}
 
-	// 2. SHM TAIL cache
-	tailPath := filepath.Join(shmDir, fmt.Sprintf("tail_%d.bin", msgID))
-	if needed > 0 && pos >= max(0, totalSize-tailCacheSize) {
-		if f, err := os.Open(tailPath); err == nil {
-			if fi, err := f.Stat(); err == nil {
-				tailOff := pos - (totalSize - fi.Size())
-				if tailOff >= 0 && tailOff < fi.Size() {
-					toRead := min(fi.Size()-tailOff, needed)
-					if _, err := f.Seek(tailOff, io.SeekStart); err == nil {
-						if n, err := io.CopyN(w, f, toRead); err == nil && n > 0 {
-							pos += n
-							needed -= n
-							statHitTail.Add(1)
-							statBytes.Add(n)
-							if flusher != nil {
-								flusher.Flush()
-							}
-						}
-					}
-				}
-			}
-			f.Close()
+	// 1. SHM HEAD / TAIL cache
+	sendPart := func(path string, base int64, atEnd bool, hits *atomic.Int64) bool {
+		f, err := os.Open(path)
+		if err != nil {
+			return true
 		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			return true
+		}
+		if atEnd {
+			base = totalSize - fi.Size()
+		}
+		off := pos - base
+		if off < 0 || off >= fi.Size() {
+			return true
+		}
+		n, err := copyFilePart(ctx, w, f, off, min(fi.Size()-off, needed), pace)
+		pos += n
+		needed -= n
+		hits.Add(1)
+		return err == nil
 	}
-
+	if pos < headCacheSize && !sendPart(filepath.Join(shmDir, fmt.Sprintf("head_%d.bin", msgID)), 0, false, &statHitHead) {
+		return
+	}
+	if needed > 0 && pos >= max(0, totalSize-tailCacheSize) &&
+		!sendPart(filepath.Join(shmDir, fmt.Sprintf("tail_%d.bin", msgID)), 0, true, &statHitTail) {
+		return
+	}
 	if needed <= 0 {
 		return
 	}
 
-	// 3. 4-Way Parallel Ordered Multi-Bot Pipeline (4 bots fetch simultaneously = 3-4x faster!)
-	ctx, cancelStream := context.WithCancel(r.Context())
-	defer cancelStream()
-
-	type chunkJob struct {
-		curPos     int64
-		left       int64
-		alignedOff int64
-		reqLimit   int
-		cacheBlk   bool
-		resultCh   chan struct {
-			data []byte
-			err  error
-		}
+	// 2. Aligned 1MB blocks, two in flight, delivered in order. Whole blocks are cached so a
+	// reader that jumps back a moment later does not hit Telegram again.
+	type blockResult struct {
+		data []byte // nil when the block is already in SHM
+		err  error
 	}
-
-	// Build ordered chunk descriptors for this Range request
-	var jobs []*chunkJob
-	simPos := pos
-	simLeft := needed
-	for simLeft > 0 {
-		var alignedOff int64
-		var reqLimit int
-		cacheBlk := !isDownload
-		if simPos > 0 && !isDownload && (simPos%chunkAlign != 0) {
-			alignedOff = (simPos / seekFirstChunk) * seekFirstChunk
-			reqLimit = seekFirstChunk
-			cacheBlk = false
-		} else {
-			alignedOff = (simPos / chunkAlign) * chunkAlign
-			reqLimit = chunkSize
-		}
-		avail := (alignedOff + int64(reqLimit)) - simPos
-		take := min(avail, simLeft)
-		jobs = append(jobs, &chunkJob{
-			curPos:     simPos,
-			left:       take,
-			alignedOff: alignedOff,
-			reqLimit:   reqLimit,
-			cacheBlk:   cacheBlk,
-			resultCh: make(chan struct {
-				data []byte
-				err  error
-			}, 1),
-		})
-		simPos += take
-		simLeft -= take
+	type blockJob struct {
+		off    int64
+		result chan blockResult
 	}
-
-	// Sliding window of 2 parallel fetchers with global concurrency cap
-	const parallelFetchers = 2
-	sem := make(chan struct{}, parallelFetchers)
+	blkPath := func(off int64) string {
+		return filepath.Join(shmDir, fmt.Sprintf("blk_%d_%d.bin", msgID, off))
+	}
+	jobs := make(chan *blockJob, 1)
+	first, last := pos/chunkAlign*chunkAlign, pos+needed
 	go func() {
-		for _, job := range jobs {
+		defer close(jobs)
+		for off := first; off < last; off += chunkAlign {
+			j := &blockJob{off: off, result: make(chan blockResult, 1)}
 			select {
-			case sem <- struct{}{}:
+			case jobs <- j:
 			case <-ctx.Done():
 				return
 			}
-			j := job
 			go func() {
-				data, err := fetchBlockSingleflight(ctx, msgID, j.alignedOff, j.reqLimit, j.cacheBlk)
-				j.resultCh <- struct {
-					data []byte
-					err  error
-				}{data: data, err: err}
+				if _, err := os.Stat(blkPath(j.off)); err == nil {
+					j.result <- blockResult{}
+					return
+				}
+				data, err := fetchBlockSingleflight(ctx, msgID, j.off, chunkSize, !isDownload)
+				j.result <- blockResult{data: data, err: err}
 			}()
 		}
 	}()
 
-	var headBuf []byte
-	var headOwned bool
-	if start == 0 {
-		if _, err := os.Stat(headPath); err != nil {
-			headWriteMu.Lock()
-			if !activeHeadWrite[msgID] && len(activeHeadWrite) < 4 {
-				activeHeadWrite[msgID] = true
-				headOwned = true
-			}
-			headWriteMu.Unlock()
-			if headOwned {
-				defer func() {
-					headWriteMu.Lock()
-					delete(activeHeadWrite, msgID)
-					headWriteMu.Unlock()
-				}()
-				headBuf = make([]byte, 0, min(headCacheSize, totalSize))
-			}
-		}
-	}
-
-	for i, job := range jobs {
+	for job := range jobs {
+		var res blockResult
 		select {
 		case <-ctx.Done():
 			return
-		case res := <-job.resultCh:
-			<-sem
-			jobs[i] = nil
-			if res.err != nil || len(res.data) == 0 {
-				statErrors.Add(1)
-				return
-			}
-			skip := job.curPos - job.alignedOff
-			if skip < 0 || skip >= int64(len(res.data)) {
-				return
-			}
-			piece := res.data[skip:]
-			if int64(len(piece)) > job.left {
-				piece = piece[:job.left]
-			}
-			nw, err := w.Write(piece)
-			if err != nil {
-				return
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-			if headBuf != nil && len(headBuf) < headCacheSize {
-				take := min(len(piece), headCacheSize-len(headBuf))
-				headBuf = append(headBuf, piece[:take]...)
-			}
-			statBytes.Add(int64(nw))
+		case res = <-job.result:
 		}
-	}
-	if len(headBuf) >= 262144 {
-		enqueueSHMWrite(headPath, headBuf)
+		skip := pos - job.off
+		take := min(chunkAlign-skip, needed)
+		if res.err == nil && res.data == nil {
+			if f := openBlock(blkPath(job.off)); f != nil {
+				n, err := copyFilePart(ctx, w, f, skip, take, pace)
+				f.Close()
+				pos += n
+				needed -= n
+				statHitShm.Add(1)
+				if err != nil {
+					return
+				}
+				continue
+			}
+			res.data, res.err = fetchBlockSingleflight(ctx, msgID, job.off, chunkSize, !isDownload)
+		}
+		if res.err != nil || skip < 0 || skip+take > int64(len(res.data)) {
+			if ctx.Err() == nil {
+				statErrors.Add(1)
+			}
+			return
+		}
+		nw, err := w.Write(res.data[skip : skip+take])
+		statBytes.Add(int64(nw))
+		if err != nil {
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		pos += take
+		needed -= take
+		if !pace.wait(ctx, take) {
+			return
+		}
 	}
 }
 
@@ -1487,6 +1701,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 			"avg_chunk_ms":    float64(bw.avgChunkNs.Load()) / 1e6,
 			"cached_docs":     dc,
 			"errors":          bw.errorCount.Load(),
+			"cooldown_s":      max(0, bw.cooldownUntil.Load()-time.Now().Unix()),
 		})
 	}
 	pool.mu.RUnlock()
@@ -1495,7 +1710,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":         "ok",
 		"engine":         "go-gotd",
-		"version":        "1.3-lowram",
+		"version":        "1.5",
 		"uptime":         int(time.Since(startTime).Seconds()),
 		"go_heap_mb":     float64(mem.HeapAlloc) / (1024 * 1024),
 		"go_sys_mb":      float64(mem.Sys) / (1024 * 1024),
@@ -1506,6 +1721,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 			"active_requests": active,
 			"workers":         workers,
 		},
+		"error_kinds": errorKindsSnapshot(),
 		"stats": map[string]any{
 			"total_requests":       statRequests.Load(),
 			"total_bytes_served":   statBytes.Load(),
@@ -1516,6 +1732,8 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 			"cache_hits_sf":        statHitSF.Load(),
 			"cache_hits_ssd":       statHitSSD.Load(),
 			"bot_failovers":        statFailovers.Load(),
+			"windows_shrunk":       statWinShrunk.Load(),
+			"paced_ms":             statPacedMs.Load(),
 		},
 	})
 }
@@ -1556,9 +1774,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	prepareSSDCache()
 	tokens := loadBotTokens()
-	log.Printf("DarkMora Go Turbo Streamer v1.3-lowram starting with %d bots on http://%s", len(tokens), listenAddr)
+	log.Printf("DarkMora Go Turbo Streamer v1.5 starting with %d bots on http://%s", len(tokens), listenAddr)
 	pool.init(ctx, tokens)
+	initExtAnitoob(ctx)
 
 	// Bounded SHM cache writer pool (2 workers, no unbounded goroutines)
 	for i := 0; i < 2; i++ {
@@ -1590,6 +1810,7 @@ func main() {
 	}()
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/stream/ext/anitoob/", handleExtAnitoobStream)
 	mux.HandleFunc("/stream/", handleStream)
 	mux.HandleFunc("/stream", handleStream)
 	mux.HandleFunc("/episode-proxy", handleStream)

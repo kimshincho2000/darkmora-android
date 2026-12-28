@@ -24,13 +24,11 @@ jobs:
 
       - name: Tidy and Build Linux amd64 Binary
         working-directory: stream-go
-        env:
-          CGO_ENABLED: '0'
-          GOOS: linux
-          GOARCH: amd64
         run: |
           go mod tidy
-          go build -trimpath -ldflags="-s -w" -o stream_go_bin .
+          go vet .
+          go test -race -v -count=1 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o stream_go_bin .
           ls -lh stream_go_bin
 
       - name: Upload Go Streamer Artifact
