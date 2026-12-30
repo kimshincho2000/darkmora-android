@@ -647,7 +647,7 @@ func verifyStreamToken(token string, animeID, qism, msgID int, ip string) bool {
 		slots[t.Format("2006010215")] = true
 	}
 
-	valid := false
+	valid, episodeToken := false, false
 	for slot := range slots {
 		if msgID > 0 {
 			if hmac.Equal([]byte(hmacHex(streamSecret, fmt.Sprintf("stream:msg:%d:%s", msgID, slot))), []byte(token)) {
@@ -658,10 +658,14 @@ func verifyStreamToken(token string, animeID, qism, msgID int, ip string) bool {
 		if animeID > 0 && qism > 0 {
 			if hmac.Equal([]byte(hmacHex(streamSecret, fmt.Sprintf("stream:%d:%d:%s", animeID, qism, slot))), []byte(token)) ||
 				hmac.Equal([]byte(hmacHex(streamSecret, fmt.Sprintf("stream:%d:%d:%s:%s", animeID, qism, subnet, slot))), []byte(token)) {
-				valid = true
+				valid, episodeToken = true, true
 				break
 			}
 		}
+	}
+	// An episode token does not sign the video number, so check that it belongs there.
+	if valid && episodeToken && msgID > 0 && !episodeOwnsVideo(animeID, qism, msgID, now) {
+		return false
 	}
 	if valid {
 		tokenCacheMu.Lock()
@@ -1787,7 +1791,7 @@ func main() {
 
 	prepareSSDCache()
 	tokens := loadBotTokens()
-	log.Printf("DarkMora Go Turbo Streamer v1.5 starting with %d bots on http://%s", len(tokens), listenAddr)
+	log.Printf("DarkMora Go Turbo Streamer v1.5.5 starting with %d bots on http://%s", len(tokens), listenAddr)
 	pool.init(ctx, tokens)
 	initExtAnitoob(ctx)
 
