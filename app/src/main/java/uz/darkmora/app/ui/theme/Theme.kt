@@ -12,19 +12,19 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 
-private val DarkColorScheme = darkColorScheme(
+private fun darkScheme(palette: DarkMoraColors) = darkColorScheme(
     primary = PrimaryBlue,
     secondary = AccentViolet,
     tertiary = PrimaryGlow,
-    background = DarkPalette.bgPrimary,
-    surface = DarkPalette.bgSurface,
+    background = palette.bgPrimary,
+    surface = palette.bgSurface,
     onPrimary = DarkPalette.textPrimary,
     onSecondary = DarkPalette.textPrimary,
     onBackground = DarkPalette.textPrimary,
     onSurface = DarkPalette.textPrimary
 )
 
-private val LightColorScheme = lightColorScheme(
+private fun lightScheme() = lightColorScheme(
     primary = PrimaryBlue,
     secondary = AccentViolet,
     tertiary = PrimaryBlue,
@@ -41,8 +41,8 @@ fun DarkMoraTheme(
     isDarkTheme: Boolean = AppThemeState.isDark,
     content: @Composable () -> Unit
 ) {
-    val palette = if (isDarkTheme) DarkPalette else LightPalette
-    val colorScheme = if (isDarkTheme) DarkColorScheme else LightColorScheme
+    val palette = CurrentPalette
+    val colorScheme = if (isDarkTheme) darkScheme(palette) else lightScheme()
 
     val view = LocalView.current
     if (!view.isInEditMode) {

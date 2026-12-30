@@ -61,6 +61,7 @@ import java.io.File
 fun ProfileScreen(
     onNavigateToFavorites: () -> Unit,
     onNavigateToDownloads: () -> Unit = {},
+    onNavigateToSettings: () -> Unit = {},
     onAnimeClick: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -422,6 +423,13 @@ fun ProfileScreen(
                 .background(BgCard)
                 .border(0.8.dp, CardBorder, RoundedCornerShape(22.dp))
         ) {
+            CleanProfileRow(
+                icon = Icons.Outlined.Tune,
+                title = tr("Barcha sozlamalar", "All Settings", "Все настройки"),
+                onClick = onNavigateToSettings
+            )
+            ProfileRowDivider()
+
             CleanProfileRow(
                 icon = Icons.Outlined.ListAlt,
                 title = tr("Ilova haqida", "About Us", "О приложении"),
@@ -1047,7 +1055,7 @@ fun ProfileScreen(
                     ) {
                         OutlinedButton(
                             onClick = {
-                                context.cacheDir.deleteRecursively()
+                                scope.launch { AppStorage.clearCache(context) }
                                 Toast.makeText(
                                     context,
                                     tr("Kesh tozalandi!", "Cache cleared!", "Кэш очищен!"),

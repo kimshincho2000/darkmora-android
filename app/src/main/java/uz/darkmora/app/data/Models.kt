@@ -225,7 +225,8 @@ data class AniSkipResponse(
     val ok: Boolean = false,
     val op: List<Double>? = null,
     val ed: List<Double>? = null,
-    val recap: List<Double>? = null
+    val recap: List<Double>? = null,
+    @SerializedName("need_dur") val needDuration: Boolean = false
 )
 
 data class W2gCreateResponse(
@@ -243,7 +244,13 @@ data class W2gRoomInfo(
     @SerializedName("current_time") val currentTime: Double = 0.0,
     @SerializedName("is_playing") val isPlaying: Boolean = true,
     val viewers: Int = 1,
-    @SerializedName("updated_at") val updatedAt: Double = 0.0
+    @SerializedName("updated_at") val updatedAt: Double = 0.0,
+    @SerializedName("host_id") val hostId: String = ""
+)
+
+data class W2gActionResponse(
+    val ok: Boolean = false,
+    val error: String? = null
 )
 
 data class W2gMemberItem(

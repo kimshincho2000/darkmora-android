@@ -4,6 +4,7 @@ package uz.darkmora.app
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -12,6 +13,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -48,16 +51,22 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.view.WindowCompat
 import androidx.navigation.NavType
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
 import kotlinx.coroutines.launch
+import uz.darkmora.app.data.AppSettings
+import uz.darkmora.app.data.MotionStyle
 import uz.darkmora.app.data.UpdateInfo
 import uz.darkmora.app.data.UserSessionManager
+import uz.darkmora.app.data.WatchEntry
 import uz.darkmora.app.network.DarkmoraApi
 import uz.darkmora.app.notifications.DarkmoraNotificationHelper
 import uz.darkmora.app.ui.components.IntroOverlay
+import uz.darkmora.app.ui.motion.PageMotion
+import uz.darkmora.app.ui.motion.tabMotion
 import uz.darkmora.app.ui.screens.*
 import uz.darkmora.app.ui.theme.*
 import kotlin.math.abs
@@ -95,6 +104,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        onUserLeave?.invoke()
+    }
+
+    companion object {
+        /** Set by the player while it is open, to continue in picture-in-picture. */
+        var onUserLeave: (() -> Unit)? = null
+    }
+
     private fun extractTargetSlug(intent: Intent?): String? {
         val extraSlug = intent?.getStringExtra("target_anime_slug")?.trim()
         if (!extraSlug.isNullOrBlank()) return extraSlug
@@ -121,7 +140,7 @@ fun MainApp(
     val navController = rememberNavController()
     val scope = rememberCoroutineScope()
 
-    var showIntroOverlay by remember { mutableStateOf(initialTargetSlug.isNullOrBlank()) }
+    var showIntroOverlay by remember { mutableStateOf(AppSettings.showIntro && initialTargetSlug.isNullOrBlank()) }
     var autoUpdateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var showAutoUpdateDialog by remember { mutableStateOf(false) }
 
@@ -169,17 +188,31 @@ fun MainApp(
         NavHost(
             navController = navController,
             startDestination = "main_tabs",
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxSize(),
+            enterTransition = { PageMotion.enter() },
+            exitTransition = { PageMotion.exit() },
+            popEnterTransition = { PageMotion.popEnter() },
+            popExitTransition = { PageMotion.popExit() }
         ) {
             composable("main_tabs") {
                 MainTabsScreen(
                     onAnimeClick = { slug ->
                         navController.navigate("detail/$slug")
                     },
+                    onContinueWatching = { entry ->
+                        navController.navigate("detail/${Uri.encode(entry.slug)}?play=${entry.ep}")
+                    },
                     onDownloadsClick = {
                         navController.navigate("downloads")
+                    },
+                    onSettingsClick = {
+                        navController.navigate("settings")
                     }
                 )
+            }
+
+            composable("settings") {
+                SettingsScreen(onBackClick = { navController.popBackStack() })
             }
 
             composable("downloads") {
@@ -206,12 +239,19 @@ fun MainApp(
             }
 
             composable(
-                route = "detail/{slug}",
-                arguments = listOf(navArgument("slug") { type = NavType.StringType })
+                route = "detail/{slug}?play={play}",
+                arguments = listOf(
+                    navArgument("slug") { type = NavType.StringType },
+                    navArgument("play") {
+                        type = NavType.IntType
+                        defaultValue = 0
+                    }
+                )
             ) { backStackEntry ->
                 val slug = backStackEntry.arguments?.getString("slug") ?: ""
                 AnimeDetailScreen(
                     slug = slug,
+                    autoPlayEpisode = backStackEntry.arguments?.getInt("play") ?: 0,
                     onBackClick = { navController.popBackStack() },
                     onPlayEpisode = { b64Url, b64Title, animeSlug, epNum ->
                         navController.navigate("player/$b64Url/$b64Title?slug=$animeSlug&ep=$epNum")
@@ -232,7 +272,10 @@ fun MainApp(
                         type = NavType.IntType
                         defaultValue = 1
                     }
-                )
+                ),
+                // The video surface cannot be scaled or tilted with the page, so it only fades.
+                enterTransition = { fadeIn(tween(260)) },
+                popExitTransition = { fadeOut(tween(200)) }
             ) { backStackEntry ->
                 val videoUrl = backStackEntry.arguments?.getString("videoUrl") ?: ""
                 val title = backStackEntry.arguments?.getString("title") ?: ""
@@ -241,7 +284,7 @@ fun MainApp(
                 PlayerScreen(
                     videoUrlEncoded = videoUrl,
                     titleEncoded = title,
-                    slug = slug,
+                    initialSlug = slug,
                     initialEpisode = ep,
                     onBackClick = { navController.popBackStack() }
                 )
@@ -277,7 +320,9 @@ data class NavItem(
 @Composable
 fun MainTabsScreen(
     onAnimeClick: (String) -> Unit,
-    onDownloadsClick: () -> Unit = {}
+    onContinueWatching: (WatchEntry) -> Unit = {},
+    onDownloadsClick: () -> Unit = {},
+    onSettingsClick: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
 
@@ -292,57 +337,63 @@ fun MainTabsScreen(
 
     val pagerState = rememberPagerState(pageCount = { navItems.size })
 
+    fun openTab(index: Int) {
+        scope.launch {
+            if (AppSettings.motion == MotionStyle.NONE) {
+                pagerState.scrollToPage(index)
+            } else {
+                pagerState.animateScrollToPage(
+                    page = index,
+                    animationSpec = tween(
+                        durationMillis = PageMotion.durationMs + 100,
+                        easing = FastOutSlowInEasing
+                    )
+                )
+            }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize()
         ) { page ->
-            when (page) {
-                0 -> HomeScreen(
-                    onAnimeClick = onAnimeClick,
-                    onSeeAllClick = {
-                        scope.launch {
-                            pagerState.animateScrollToPage(
-                                page = 1,
-                                animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing)
-                            )
+            // Earlier tabs stay on top, so the next one can rise from behind them.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(-page.toFloat())
+                    .tabMotion(pagerState, page)
+            ) {
+                when (page) {
+                    0 -> HomeScreen(
+                        onAnimeClick = onAnimeClick,
+                        onContinueWatching = onContinueWatching,
+                        onSeeAllClick = {
+                            openTab(1)
+                        },
+                        onProfileClick = {
+                            openTab(3)
                         }
-                    },
-                    onProfileClick = {
-                        scope.launch {
-                            pagerState.animateScrollToPage(
-                                page = 3,
-                                animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing)
-                            )
+                    )
+                    1 -> CatalogScreen(
+                        onAnimeClick = onAnimeClick
+                    )
+                    2 -> FavoritesScreen(
+                        onAnimeClick = onAnimeClick,
+                        onExploreClick = {
+                            openTab(1)
                         }
-                    }
-                )
-                1 -> CatalogScreen(
-                    onAnimeClick = onAnimeClick
-                )
-                2 -> FavoritesScreen(
-                    onAnimeClick = onAnimeClick,
-                    onExploreClick = {
-                        scope.launch {
-                            pagerState.animateScrollToPage(
-                                page = 1,
-                                animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing)
-                            )
-                        }
-                    }
-                )
-                3 -> ProfileScreen(
-                    onNavigateToFavorites = {
-                        scope.launch {
-                            pagerState.animateScrollToPage(
-                                page = 2,
-                                animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing)
-                            )
-                        }
-                    },
-                    onNavigateToDownloads = onDownloadsClick,
-                    onAnimeClick = onAnimeClick
-                )
+                    )
+                    3 -> ProfileScreen(
+                        onNavigateToFavorites = {
+                            openTab(2)
+                        },
+                        onNavigateToDownloads = onDownloadsClick,
+                        onNavigateToSettings = onSettingsClick,
+                        onAnimeClick = onAnimeClick
+                    )
+                }
             }
         }
 
@@ -368,12 +419,7 @@ fun MainTabsScreen(
             items = navItems,
             pagerState = pagerState,
             onItemSelected = { index ->
-                scope.launch {
-                    pagerState.animateScrollToPage(
-                        page = index,
-                        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing)
-                    )
-                }
+                openTab(index)
             },
             modifier = Modifier.align(Alignment.BottomCenter)
         )

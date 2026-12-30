@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
+import uz.darkmora.app.data.AppSettings
 
 // Global reactive theme & language state (persisted via UserSessionManager)
 object AppThemeState {
@@ -82,24 +83,56 @@ val LightPalette = DarkMoraColors(
 
 val LocalAppColors = compositionLocalOf { DarkPalette }
 
-// Dynamic getters so all existing screens automatically adapt to Light & Dark mode!
-val BgDark: Color get() = if (AppThemeState.isDark) DarkPalette.bgPrimary else LightPalette.bgPrimary
-val BgSurface: Color get() = if (AppThemeState.isDark) DarkPalette.bgSurface else LightPalette.bgSurface
-val BgCard: Color get() = if (AppThemeState.isDark) DarkPalette.bgCard else LightPalette.bgCard
-val CardBorder: Color get() = if (AppThemeState.isDark) DarkPalette.cardBorder else LightPalette.cardBorder
-val DividerTone: Color get() = if (AppThemeState.isDark) DarkPalette.dividerColor else LightPalette.dividerColor
+// True black for OLED screens: the pixels stay off behind the content.
+val PureBlackPalette = DarkPalette.copy(
+    bgPrimary = Color(0xFF000000),
+    bgSurface = Color(0xFF0B0C11),
+    bgCard = Color(0xFF101219),
+    navBarBg = Color(0xFF0B0C11),
+    pillBg = Color(0xFF101219)
+)
 
-val TextPrimary: Color get() = if (AppThemeState.isDark) DarkPalette.textPrimary else LightPalette.textPrimary
-val TextMuted: Color get() = if (AppThemeState.isDark) DarkPalette.textSecondary else LightPalette.textSecondary
-val TextDim: Color get() = if (AppThemeState.isDark) DarkPalette.textMuted else LightPalette.textMuted
+val CurrentPalette: DarkMoraColors
+    get() = when {
+        !AppThemeState.isDark -> LightPalette
+        AppSettings.pureBlack -> PureBlackPalette
+        else -> DarkPalette
+    }
 
-val NavSurface: Color get() = if (AppThemeState.isDark) DarkPalette.navBarBg else LightPalette.navBarBg
-val NavActiveOrb: Color get() = if (AppThemeState.isDark) DarkPalette.navOrbBg else LightPalette.navOrbBg
-val NavActiveIcon: Color get() = if (AppThemeState.isDark) DarkPalette.navOrbIcon else LightPalette.navOrbIcon
-val NavInactiveIcon: Color get() = if (AppThemeState.isDark) DarkPalette.navInactiveIcon else LightPalette.navInactiveIcon
+// Dynamic getters so all existing screens automatically adapt to the chosen theme
+val BgDark: Color get() = CurrentPalette.bgPrimary
+val BgSurface: Color get() = CurrentPalette.bgSurface
+val BgCard: Color get() = CurrentPalette.bgCard
+val CardBorder: Color get() = CurrentPalette.cardBorder
+val DividerTone: Color get() = CurrentPalette.dividerColor
 
-val PrimaryBlue = Color(0xFF3B82F6)
-val PrimaryGlow = Color(0xFF60A5FA)
+val TextPrimary: Color get() = CurrentPalette.textPrimary
+val TextMuted: Color get() = CurrentPalette.textSecondary
+val TextDim: Color get() = CurrentPalette.textMuted
+
+val NavSurface: Color get() = CurrentPalette.navBarBg
+val NavActiveOrb: Color get() = CurrentPalette.navOrbBg
+val NavActiveIcon: Color get() = CurrentPalette.navOrbIcon
+val NavInactiveIcon: Color get() = CurrentPalette.navInactiveIcon
+
+/** Accent colours offered in Settings: main tone and its lighter glow. */
+data class AccentPreset(val main: Color, val glow: Color)
+
+val AccentPresets = listOf(
+    AccentPreset(Color(0xFF3B82F6), Color(0xFF60A5FA)),
+    AccentPreset(Color(0xFF8B5CF6), Color(0xFFA78BFA)),
+    AccentPreset(Color(0xFFE11D48), Color(0xFFFB7185)),
+    AccentPreset(Color(0xFFEA580C), Color(0xFFFB923C)),
+    AccentPreset(Color(0xFF059669), Color(0xFF34D399)),
+    AccentPreset(Color(0xFF0891B2), Color(0xFF22D3EE)),
+    AccentPreset(Color(0xFFDB2777), Color(0xFFF472B6))
+)
+
+private val CurrentAccent: AccentPreset
+    get() = AccentPresets.getOrElse(AppSettings.accentIndex) { AccentPresets[0] }
+
+val PrimaryBlue: Color get() = CurrentAccent.main
+val PrimaryGlow: Color get() = CurrentAccent.glow
 val AccentViolet = Color(0xFF8B5CF6)
 val RatingGold = Color(0xFFFBBF24)
 val GreenOnline = Color(0xFF10B981)

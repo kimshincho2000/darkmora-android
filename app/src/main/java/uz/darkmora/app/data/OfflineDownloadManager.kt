@@ -1,6 +1,7 @@
 package uz.darkmora.app.data
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.os.Environment
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -151,6 +152,11 @@ object OfflineDownloadManager {
         return f.exists() && f.length() > 0L
     }
 
+    private fun isMeteredNetwork(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        return cm?.isActiveNetworkMetered ?: false
+    }
+
     fun startDownload(
         context: Context,
         anime: Anime,
@@ -167,6 +173,13 @@ object OfflineDownloadManager {
         if (url.isBlank() || (!url.startsWith("http://") && !url.startsWith("https://"))) {
             scope.launch(Dispatchers.Main) {
                 onResult(false, "Ushbu qism uchun yuklab olish manzili topilmadi")
+            }
+            return
+        }
+
+        if (AppSettings.downloadWifiOnly && isMeteredNetwork(appCtx)) {
+            scope.launch(Dispatchers.Main) {
+                onResult(false, "Sozlamalarda \"Faqat Wi-Fi orqali yuklash\" yoqilgan. Wi-Fi'ga ulaning")
             }
             return
         }

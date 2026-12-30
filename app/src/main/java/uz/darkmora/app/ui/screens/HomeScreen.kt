@@ -40,6 +40,8 @@ import uz.darkmora.app.data.Anime
 import uz.darkmora.app.data.AppBroadcastItem
 import uz.darkmora.app.data.HomeData
 import uz.darkmora.app.data.UserSessionManager
+import uz.darkmora.app.data.WatchEntry
+import uz.darkmora.app.data.WatchProgress
 import uz.darkmora.app.network.DarkmoraApi
 import uz.darkmora.app.notifications.DarkmoraNotificationHelper
 import uz.darkmora.app.ui.components.*
@@ -48,6 +50,7 @@ import uz.darkmora.app.ui.theme.*
 @Composable
 fun HomeScreen(
     onAnimeClick: (String) -> Unit,
+    onContinueWatching: (WatchEntry) -> Unit = {},
     onSeeAllClick: () -> Unit,
     onProfileClick: () -> Unit = {}
 ) {
@@ -95,6 +98,8 @@ fun HomeScreen(
     val latestItems = remember(homeData) {
         (homeData?.latest ?: homeData?.latestEpisodes ?: homeData?.trending ?: emptyList()).take(12)
     }
+
+    val continueEntries = remember(WatchProgress.entries) { WatchProgress.continueWatching() }
 
     val unreadCount = remember(latestItems, broadcasts, readNotifIds) {
         latestItems.count { !readNotifIds.contains(it.id) } +
@@ -324,6 +329,17 @@ fun HomeScreen(
                             HeroCarousel(
                                 featuredList = featuredList,
                                 onAnimeClick = onAnimeClick
+                            )
+                        }
+                    }
+
+                    if (continueEntries.isNotEmpty()) {
+                        item(key = "continue_watching") {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            ContinueWatchingRow(
+                                entries = continueEntries,
+                                onPlay = onContinueWatching,
+                                onRemove = { WatchProgress.remove(it.slug) }
                             )
                         }
                     }

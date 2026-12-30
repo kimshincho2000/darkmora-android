@@ -12,6 +12,7 @@ import android.graphics.RuntimeShader
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -21,10 +22,17 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.content.ContextCompat
+import androidx.core.util.Consumer
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
@@ -64,6 +72,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -74,6 +83,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -87,21 +98,28 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import uz.darkmora.app.MainActivity
 import uz.darkmora.app.cast.TvCastForegroundService
 import uz.darkmora.app.cast.TvCastState
 import uz.darkmora.app.data.Anime
+import uz.darkmora.app.data.AppSettings
 import uz.darkmora.app.data.Episode
 import uz.darkmora.app.data.UserSessionManager
 import uz.darkmora.app.data.W2gMemberItem
 import uz.darkmora.app.data.W2gMessageItem
+import uz.darkmora.app.data.WatchProgress
 import uz.darkmora.app.network.DarkmoraApi
 import uz.darkmora.app.ui.components.bounceClick
 import uz.darkmora.app.ui.theme.*
@@ -157,12 +175,13 @@ private val GlassBorderBrush = Brush.verticalGradient(
 fun PlayerScreen(
     videoUrlEncoded: String,
     titleEncoded: String,
-    slug: String = "",
+    initialSlug: String = "",
     initialEpisode: Int = 1,
     onBackClick: () -> Unit
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    val focusManager = LocalFocusManager.current
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
     val sessionManager = remember { UserSessionManager(context) }
@@ -186,6 +205,8 @@ fun PlayerScreen(
         }
     }
 
+    // Changes when the user joins a room that is watching another anime.
+    var slug by remember { mutableStateOf(initialSlug) }
     var currentVideoUrl by remember { mutableStateOf(initialUrl) }
     var currentTitle by remember { mutableStateOf(initialTitle) }
     var currentEpNum by remember { mutableIntStateOf(initialEpisode) }
@@ -233,7 +254,7 @@ fun PlayerScreen(
     // Custom UI Overlay States matching the photo
     var showControls by remember { mutableStateOf(true) }
     var activeBottomSheet by remember { mutableStateOf<String?>(null) } // "info", "insight", "continue", "cast", "audio", "speed"
-    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var playbackSpeed by remember { mutableFloatStateOf(AppSettings.defaultSpeed) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var audioBoostEnabled by remember { mutableStateOf(false) }
     var discoveredTvs by remember { mutableStateOf<List<DlnaTvDevice>>(emptyList()) }
@@ -247,7 +268,7 @@ fun PlayerScreen(
     var skipEd by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var skipRecap by remember { mutableStateOf<Pair<Double, Double>?>(null) }
 
-    val w2gClientId = remember { "and_" + (System.currentTimeMillis() % 1000000L).toString(36) }
+    var w2gClientId by remember { mutableStateOf("") }
     val currentUserProfile = remember { sessionManager.getUser() }
     val w2gUserName = remember { currentUserProfile?.getEffectiveName() ?: "Mehmon" }
     val w2gUsername = remember { currentUserProfile?.username ?: "" }
@@ -255,42 +276,62 @@ fun PlayerScreen(
     var w2gRoomCode by remember { mutableStateOf<String?>(null) }
     var w2gShareUrl by remember { mutableStateOf("") }
     var w2gViewers by remember { mutableIntStateOf(1) }
+    var w2gHostId by remember { mutableStateOf("") }
+    var w2gBusy by remember { mutableStateOf(false) }
+    var w2gSending by remember { mutableStateOf(false) }
+    var w2gUnread by remember { mutableIntStateOf(0) }
+    val w2gPollNow = remember { Channel<Unit>(Channel.CONFLATED) }
+    val flyingReactions = remember { mutableStateListOf<Triple<Int, String, Int>>() }
+    val isPartyHost = w2gRoomCode != null && w2gHostId.isNotEmpty() && w2gHostId == w2gClientId
     var w2gJoinInput by remember { mutableStateOf("") }
     var w2gChatInput by remember { mutableStateOf("") }
     var w2gLastUpdated by remember { mutableDoubleStateOf(0.0) }
     var w2gLastMsgId by remember { mutableIntStateOf(0) }
     var w2gMembers by remember { mutableStateOf<List<W2gMemberItem>>(emptyList()) }
     var w2gMessages by remember { mutableStateOf<List<W2gMessageItem>>(emptyList()) }
-    var w2gSelectedMember by remember { mutableStateOf<W2gMemberItem?>(null) }
     var w2gFloatBanner by remember { mutableStateOf<String?>(null) }
-    var w2gVoiceAutoPlay by remember { mutableStateOf(true) }
+    var w2gPlayingVoiceId by remember { mutableStateOf<Int?>(null) }
     var w2gIsRecording by remember { mutableStateOf(false) }
     var w2gRecSeconds by remember { mutableIntStateOf(0) }
     val w2gRecorderRef = remember { mutableStateOf<MediaRecorder?>(null) }
     val w2gRecFileRef = remember { mutableStateOf<File?>(null) }
     val w2gVoicePlayerRef = remember { mutableStateOf<MediaPlayer?>(null) }
 
-    fun playW2gVoice(url: String) {
-        if (url.isBlank()) return
+    fun stopW2gVoice() {
+        val mp = w2gVoicePlayerRef.value
+        w2gVoicePlayerRef.value = null
+        w2gPlayingVoiceId = null
+        try { mp?.release() } catch (_: Exception) {}
+    }
+
+    fun playW2gVoice(message: W2gMessageItem) {
+        stopW2gVoice()
+        if (message.audioUrl.isBlank()) return
         try {
-            w2gVoicePlayerRef.value?.let {
-                try { it.stop() } catch (_: Exception) {}
-                try { it.release() } catch (_: Exception) {}
-            }
-            val mp = MediaPlayer().apply {
-                setDataSource(url)
-                setOnPreparedListener { it.start() }
-                setOnCompletionListener {
-                    try { it.release() } catch (_: Exception) {}
-                }
-                setOnErrorListener { p, _, _ ->
-                    try { p.release() } catch (_: Exception) {}
-                    true
-                }
-                prepareAsync()
-            }
+            val mp = MediaPlayer()
             w2gVoicePlayerRef.value = mp
-        } catch (_: Exception) {}
+            w2gPlayingVoiceId = message.id
+            mp.setDataSource(message.audioUrl)
+            mp.setOnPreparedListener { it.start() }
+            mp.setOnCompletionListener { if (w2gVoicePlayerRef.value === it) stopW2gVoice() }
+            mp.setOnErrorListener { failed, _, _ ->
+                if (w2gVoicePlayerRef.value === failed) stopW2gVoice()
+                true
+            }
+            mp.prepareAsync()
+        } catch (_: Exception) {
+            stopW2gVoice()
+        }
+    }
+
+    fun cancelW2gRecording() {
+        val rec = w2gRecorderRef.value ?: return
+        w2gRecorderRef.value = null
+        w2gIsRecording = false
+        w2gRecSeconds = 0
+        try { rec.stop() } catch (_: Exception) {}
+        try { rec.release() } catch (_: Exception) {}
+        try { w2gRecFileRef.value?.delete() } catch (_: Exception) {}
     }
 
     fun stopAndSendW2gVoice() {
@@ -308,19 +349,31 @@ fun PlayerScreen(
                 val b64 = withContext(Dispatchers.IO) {
                     Base64.encodeToString(outFile.readBytes(), Base64.NO_WRAP)
                 }
-                val ok = DarkmoraApi.w2gVoice(
-                    room = room,
-                    clientId = w2gClientId,
-                    name = w2gUserName,
-                    audioB64 = b64,
-                    ext = "m4a",
-                    duration = durSec,
-                    username = w2gUsername,
-                    avatar = w2gUserAvatar
-                )
+                val error = try {
+                    val res = DarkmoraApi.w2gVoice(
+                        room = room,
+                        clientId = w2gClientId,
+                        name = w2gUserName,
+                        audioB64 = b64,
+                        ext = "m4a",
+                        duration = durSec,
+                        username = w2gUsername,
+                        avatar = w2gUserAvatar
+                    )
+                    if (res.ok) null else res.error.orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
                 try { outFile.delete() } catch (_: Exception) {}
-                if (ok) Toast.makeText(context, "🎙️ Ovozli xabar yuborildi", Toast.LENGTH_SHORT).show()
-                else Toast.makeText(context, "Ovoz yuborishda xatolik", Toast.LENGTH_SHORT).show()
+                if (error == null) {
+                    w2gPollNow.trySend(Unit)
+                } else {
+                    Toast.makeText(
+                        context,
+                        error.ifBlank { tr("Ovoz yuborilmadi", "Voice message was not sent", "Голосовое не отправлено") },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         }
     }
@@ -375,21 +428,28 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(animeDetail?.malId, currentEpNum) {
+    LaunchedEffect(animeDetail?.id, currentEpNum) {
         skipOp = null
         skipEd = null
         skipRecap = null
-        val malId = animeDetail?.malId ?: 0
-        if (malId > 0 && currentEpNum > 0) {
-            try {
-                val res = DarkmoraApi.getAniSkip(malId, currentEpNum)
-                if (res.ok) {
-                    res.op?.takeIf { it.size >= 2 }?.let { skipOp = it[0] to it[1] }
-                    res.ed?.takeIf { it.size >= 2 }?.let { skipEd = it[0] to it[1] }
-                    res.recap?.takeIf { it.size >= 2 }?.let { skipRecap = it[0] to it[1] }
-                }
-            } catch (_: Exception) {}
+        val detail = animeDetail ?: return@LaunchedEffect
+        suspend fun load(durationSec: Int): Boolean {
+            val res = DarkmoraApi.getAniSkip(detail.id, detail.malId ?: 0, currentEpNum, durationSec)
+            if (!res.ok) return false
+            res.op?.takeIf { it.size >= 2 }?.let { skipOp = it[0] to it[1] }
+            res.ed?.takeIf { it.size >= 2 }?.let { skipEd = it[0] to it[1] }
+            res.recap?.takeIf { it.size >= 2 }?.let { skipRecap = it[0] to it[1] }
+            return res.needDuration
         }
+        try {
+            if (load(0)) {
+                // No exact times yet: the server compares its spare ones with the video length.
+                val length = snapshotFlow { duration }.first { it > 60_000L }
+                load((length / 1000L).toInt())
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {}
     }
     var showTvScreensaver by remember { mutableStateOf(false) }
     var seekIndicatorText by remember { mutableStateOf<String?>(null) }
@@ -404,6 +464,9 @@ fun PlayerScreen(
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val window = activity?.window
+        val originalInputMode = window?.attributes?.softInputMode
+        // The chat panel moves above the keyboard with imePadding.
+        window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         val insetsController = if (window != null) WindowCompat.getInsetsController(window, view) else null
         insetsController?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         insetsController?.hide(WindowInsetsCompat.Type.systemBars())
@@ -411,6 +474,7 @@ fun PlayerScreen(
         onDispose {
             activity?.requestedOrientation = originalOrientation
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (originalInputMode != null) window?.setSoftInputMode(originalInputMode)
             insetsController?.show(WindowInsetsCompat.Type.systemBars())
         }
     }
@@ -429,8 +493,22 @@ fun PlayerScreen(
             )
     }
 
+    var endedTick by remember { mutableIntStateOf(0) }
+    var loadedEpNum by remember { mutableIntStateOf(-1) }
+    // Where the next loaded video must start; -1 means "use the saved position".
+    var pendingStartMs by remember { mutableLongStateOf(-1L) }
+
     val exoPlayer = remember(retryKey) {
         ExoPlayer.Builder(context).build().apply {
+            // Pauses for calls and other players, and when headphones are unplugged.
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .build(),
+                true
+            )
+            setHandleAudioBecomingNoisy(true)
             playWhenReady = true
             addListener(object : Player.Listener {
                 override fun onPlaybackStateChanged(state: Int) {
@@ -439,6 +517,7 @@ fun PlayerScreen(
                         errorMessage = null
                         duration = max(0L, this@apply.duration)
                     }
+                    if (state == Player.STATE_ENDED) endedTick++
                 }
 
                 override fun onIsPlayingChanged(playing: Boolean) {
@@ -486,7 +565,20 @@ fun PlayerScreen(
             val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
             val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
                 .createMediaSource(MediaItem.fromUri(Uri.parse(currentVideoUrl)))
-            exoPlayer.setMediaSource(mediaSource)
+            val requested = pendingStartMs
+            pendingStartMs = -1L
+            val startAt = when {
+                requested >= 0L -> requested
+                AppSettings.resumePlayback && w2gRoomCode == null -> WatchProgress.resumePosition(slug, currentEpNum)
+                else -> 0L
+            }
+            duration = 0L
+            currentPosition = startAt
+            exoPlayer.setMediaSource(mediaSource, startAt)
+            loadedEpNum = currentEpNum
+            if (requested < 0L && startAt > 0L) {
+                seekIndicatorText = "${tr("Davomi", "Resuming", "Продолжение")}: ${formatDurationMs(startAt)}"
+            }
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
         } else {
@@ -505,6 +597,112 @@ fun PlayerScreen(
         }
     }
 
+    fun saveProgress() {
+        if (loadedEpNum != currentEpNum) return
+        WatchProgress.save(
+            slug = slug,
+            ep = currentEpNum,
+            title = animeBaseTitle,
+            poster = animeDetail?.displayPoster().orEmpty(),
+            positionMs = exoPlayer.currentPosition,
+            durationMs = exoPlayer.duration
+        )
+    }
+
+    LaunchedEffect(exoPlayer, isPlaying) {
+        while (isPlaying) {
+            delay(10_000L)
+            saveProgress()
+        }
+        saveProgress()
+    }
+
+    // A watch party runs at normal speed: the server counts the shared position that way.
+    LaunchedEffect(exoPlayer, playbackSpeed, w2gRoomCode == null) {
+        exoPlayer.playbackParameters = PlaybackParameters(if (w2gRoomCode == null) playbackSpeed else 1f)
+    }
+
+    // The film gets quieter while a voice message plays or is being recorded.
+    LaunchedEffect(exoPlayer, w2gPlayingVoiceId, w2gIsRecording) {
+        exoPlayer.volume = if (w2gIsRecording) 0.1f else if (w2gPlayingVoiceId != null) 0.25f else 1f
+    }
+
+    DisposableEffect(exoPlayer, audioBoostEnabled) {
+        val enhancer = if (audioBoostEnabled) {
+            try {
+                LoudnessEnhancer(exoPlayer.audioSessionId).apply {
+                    setTargetGain(900)
+                    setEnabled(true)
+                }
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        onDispose {
+            try { enhancer?.release() } catch (_: Exception) {}
+        }
+    }
+
+    // Picture-in-picture and background
+    var isInPip by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun enterPip(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity == null) return false
+        return try {
+            activity.enterPictureInPictureMode(
+                PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
+            )
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    DisposableEffect(activity) {
+        val host = activity as? ComponentActivity
+        val listener = Consumer<PictureInPictureModeChangedInfo> { info ->
+            isInPip = info.isInPictureInPictureMode
+            if (isInPip) {
+                showControls = false
+                activeBottomSheet = null
+            }
+        }
+        host?.addOnPictureInPictureModeChangedListener(listener)
+        onDispose { host?.removeOnPictureInPictureModeChangedListener(listener) }
+    }
+
+    DisposableEffect(exoPlayer, lifecycleOwner) {
+        var resumeOnStart = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    saveProgress()
+                    resumeOnStart = exoPlayer.playWhenReady
+                    exoPlayer.pause()
+                    cancelW2gRecording()
+                    stopW2gVoice()
+                }
+                Lifecycle.Event.ON_START -> if (resumeOnStart) {
+                    resumeOnStart = false
+                    exoPlayer.play()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        val leaveCallback = {
+            if (AppSettings.autoPip && exoPlayer.isPlaying) enterPip()
+            Unit
+        }
+        MainActivity.onUserLeave = leaveCallback
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (MainActivity.onUserLeave === leaveCallback) MainActivity.onUserLeave = null
+        }
+    }
+
     // Auto-hide controls after 4 seconds of inactivity while playing
     LaunchedEffect(showControls, isPlaying, lastInteractionTick, isDraggingSeek, activeBottomSheet) {
         if (showControls && isPlaying && !isDraggingSeek && activeBottomSheet == null) {
@@ -515,7 +713,8 @@ fun PlayerScreen(
 
     LaunchedEffect(seekIndicatorText) {
         if (seekIndicatorText != null) {
-            delay(800)
+            val isSeek = seekIndicatorText?.firstOrNull() in listOf('+', '-')
+            delay(if (isSeek) 800L else 2000L)
             seekIndicatorText = null
         }
     }
@@ -545,6 +744,7 @@ fun PlayerScreen(
 
     DisposableEffect(exoPlayer) {
         onDispose {
+            saveProgress()
             exoPlayer.release()
             if (TvCastState.connectedTv == null) {
                 LocalTvStreamProxy.stop()
@@ -554,6 +754,7 @@ fun PlayerScreen(
 
     fun switchEpisode(ep: Episode) {
         val nextUrl = ep.videoUrl ?: ep.embedUrl ?: ""
+        saveProgress()
         currentVideoUrl = nextUrl
         currentEpNum = ep.qism
         currentTitle = "$animeBaseTitle - ${ep.qism}-qism"
@@ -600,10 +801,233 @@ fun PlayerScreen(
     fun setSystemVolume(fraction: Float) {
         val clamped = fraction.coerceIn(0f, 1f)
         volumeFraction = clamped
-        val targetVol = (clamped * maxStreamVol).toInt()
-        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
-        exoPlayer.volume = if (audioBoostEnabled) min(1f, clamped * 1.2f) else clamped
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, (clamped * maxStreamVol).toInt(), 0)
     }
+
+    fun togglePlayback() {
+        when {
+            exoPlayer.playbackState == Player.STATE_ENDED -> {
+                exoPlayer.seekTo(0L)
+                exoPlayer.play()
+            }
+            exoPlayer.isPlaying -> exoPlayer.pause()
+            else -> exoPlayer.play()
+        }
+    }
+
+    val nextEpisode = remember(episodes, currentEpNum) {
+        episodes.filter { it.qism > currentEpNum }.minByOrNull { it.qism }
+    }
+    // null = hidden, 0 = waiting for a tap, above 0 = seconds left
+    var nextCountdown by remember { mutableStateOf<Int?>(null) }
+    val isPartyGuest = w2gRoomCode != null && !isPartyHost
+
+    LaunchedEffect(currentEpNum, isPlaying) {
+        if (isPlaying) nextCountdown = null
+    }
+
+    LaunchedEffect(endedTick) {
+        if (endedTick == 0 || isPartyGuest) return@LaunchedEffect
+        val next = nextEpisode ?: return@LaunchedEffect
+        if (!AppSettings.autoNext) {
+            nextCountdown = 0
+            return@LaunchedEffect
+        }
+        for (left in 5 downTo 1) {
+            nextCountdown = left
+            delay(1000L)
+            if (nextCountdown == null) return@LaunchedEffect
+        }
+        nextCountdown = null
+        switchEpisode(next)
+    }
+
+    /** Signed video links expire, so a retry asks for a fresh one and continues from the same place. */
+    fun retryPlayback() {
+        pendingStartMs = currentPosition
+        errorMessage = null
+        isBuffering = true
+        scope.launch {
+            val fresh = try {
+                if (slug.isBlank()) null else DarkmoraApi.getAnimeDetail(
+                    slug = slug,
+                    ep = currentEpNum,
+                    token = sessionManager.getToken()
+                ).data?.episodes
+            } catch (_: Exception) {
+                null
+            }
+            if (!fresh.isNullOrEmpty() && currentVideoUrl.startsWith("http")) {
+                episodes = fresh
+                fresh.firstOrNull { it.qism == currentEpNum }?.let { ep ->
+                    (ep.videoUrl ?: ep.embedUrl)?.takeIf { it.isNotBlank() }?.let { currentVideoUrl = it }
+                }
+            }
+            retryKey++
+        }
+    }
+
+    // ---------------------------------------------------------------- Watch party
+
+    fun leaveParty() {
+        cancelW2gRecording()
+        stopW2gVoice()
+        w2gRoomCode = null
+        w2gShareUrl = ""
+        w2gHostId = ""
+        w2gMembers = emptyList()
+        w2gMessages = emptyList()
+        w2gUnread = 0
+        activeBottomSheet = null
+    }
+
+    fun enterParty(code: String, clientId: String, shareUrl: String) {
+        w2gClientId = clientId
+        w2gHostId = ""
+        w2gShareUrl = shareUrl
+        w2gLastMsgId = 0
+        w2gLastUpdated = 0.0
+        w2gMessages = emptyList()
+        w2gMembers = emptyList()
+        w2gUnread = 0
+        w2gRoomCode = code
+    }
+
+    fun openPartyRoom() {
+        if (w2gBusy) return
+        w2gBusy = true
+        scope.launch {
+            val clientId = AppSettings.newPartyClientId()
+            var error: String? = null
+            try {
+                val res = DarkmoraApi.w2gCreate(
+                    slug = slug.ifBlank { animeBaseTitle },
+                    animeTitle = animeBaseTitle,
+                    ep = currentEpNum,
+                    currentTime = exoPlayer.currentPosition / 1000.0,
+                    isPlaying = exoPlayer.playWhenReady,
+                    clientId = clientId,
+                    hostName = w2gUserName,
+                    username = w2gUsername,
+                    avatar = w2gUserAvatar
+                )
+                val code = res.code
+                if (res.ok && !code.isNullOrBlank()) {
+                    AppSettings.rememberParty(code, clientId)
+                    enterParty(code, clientId, res.shareUrl ?: "https://darkmora.uz/#w2g/$code")
+                    w2gHostId = clientId
+                } else {
+                    error = res.error.orEmpty()
+                }
+            } catch (_: Exception) {
+                error = ""
+            }
+            w2gBusy = false
+            error?.let {
+                Toast.makeText(
+                    context,
+                    it.ifBlank { tr("Xona ochilmadi", "Could not open a room", "Не удалось открыть комнату") },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    /** Opens the episode the room is watching. Returns false when it is not available here. */
+    suspend fun followRoomEpisode(roomSlug: String, ep: Int, positionMs: Long): Boolean {
+        val otherAnime = roomSlug.isNotBlank() && roomSlug != slug
+        if (!otherAnime && ep == currentEpNum) return true
+
+        var list = episodes
+        var anime = animeDetail
+        if (otherAnime) {
+            val data = DarkmoraApi.getAnimeDetail(roomSlug, ep, sessionManager.getToken()).data
+            list = data?.episodes ?: emptyList()
+            anime = data?.anime
+        }
+        val target = list.firstOrNull { it.qism == ep } ?: return false
+        if (otherAnime) {
+            if (anime == null) return false
+            saveProgress()
+            loadedEpNum = -1
+            slug = roomSlug
+            animeDetail = anime
+            animeBaseTitle = anime.displayTitle()
+            episodes = list
+        }
+        val sheet = activeBottomSheet
+        switchEpisode(target)
+        pendingStartMs = positionMs
+        activeBottomSheet = sheet
+        return true
+    }
+
+    fun joinPartyRoom() {
+        // A pasted link works too: the code is its last part.
+        val code = w2gJoinInput.trim().substringAfterLast('/').uppercase().filter { it.isLetterOrDigit() }
+        if (code.length < 4) {
+            Toast.makeText(context, tr("Xona kodini kiriting", "Enter the room code", "Введите код комнаты"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (w2gBusy) return
+        w2gBusy = true
+        scope.launch {
+            val clientId = AppSettings.partyClientId(code)
+            var error: String? = null
+            try {
+                val res = DarkmoraApi.w2gState(code, clientId, w2gUserName, 0, w2gUsername, w2gUserAvatar)
+                val room = res.room
+                if (res.ok && room != null) {
+                    // A returning host leads the room again, so first open what the room was watching.
+                    if (room.hostId == clientId) {
+                        followRoomEpisode(room.slug, room.ep, WatchProgress.resumePosition(room.slug, room.ep))
+                    }
+                    enterParty(code, clientId, "https://darkmora.uz/#w2g/$code")
+                    w2gJoinInput = ""
+                } else {
+                    error = res.error.orEmpty()
+                }
+            } catch (_: Exception) {
+                error = ""
+            }
+            w2gBusy = false
+            error?.let {
+                Toast.makeText(
+                    context,
+                    it.ifBlank { tr("Ulanib bo'lmadi", "Could not connect", "Не удалось подключиться") },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    fun sendPartyMessage(text: String, isReaction: Boolean) {
+        val room = w2gRoomCode ?: return
+        if (text.isBlank() || (!isReaction && w2gSending)) return
+        if (!isReaction) w2gSending = true
+        scope.launch {
+            val error = try {
+                val res = DarkmoraApi.w2gChat(room, w2gClientId, w2gUserName, text, isReaction, w2gUsername, w2gUserAvatar)
+                if (res.ok) null else res.error.orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            if (!isReaction) w2gSending = false
+            if (error == null) {
+                if (!isReaction && w2gChatInput.trim() == text) w2gChatInput = ""
+                w2gPollNow.trySend(Unit)
+            } else {
+                // The text stays in the field, so nothing typed is lost.
+                Toast.makeText(
+                    context,
+                    error.ifBlank { tr("Xabar yuborilmadi", "Message was not sent", "Сообщение не отправлено") },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    BackHandler(enabled = activeBottomSheet != null) { activeBottomSheet = null }
 
     Box(
         modifier = Modifier
@@ -623,20 +1047,22 @@ fun PlayerScreen(
                         val width = size.width
                         when {
                             offset.x < width * 0.35f -> {
-                                val target = max(0L, exoPlayer.currentPosition - 10_000L)
+                                val step = AppSettings.doubleTapSeconds
+                                val target = max(0L, exoPlayer.currentPosition - step * 1000L)
                                 exoPlayer.seekTo(target)
                                 currentPosition = target
-                                seekIndicatorText = "-10s"
+                                seekIndicatorText = "-${step}s"
                             }
                             offset.x > width * 0.65f -> {
+                                val step = AppSettings.doubleTapSeconds
                                 val maxDur = if (exoPlayer.duration > 0) exoPlayer.duration else Long.MAX_VALUE
-                                val target = min(maxDur, exoPlayer.currentPosition + 10_000L)
+                                val target = min(maxDur, exoPlayer.currentPosition + step * 1000L)
                                 exoPlayer.seekTo(target)
                                 currentPosition = target
-                                seekIndicatorText = "+10s"
+                                seekIndicatorText = "+${step}s"
                             }
                             else -> {
-                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                togglePlayback()
                             }
                         }
                         lastInteractionTick++
@@ -690,7 +1116,7 @@ fun PlayerScreen(
 
         // 3. 1:1 APPLE TV+ LIQUID GLASS OVERLAY (EXACTLY AS IN PHOTO)
         AnimatedVisibility(
-            visible = showControls,
+            visible = showControls && !isInPip,
             enter = fadeIn(animationSpec = tween(220)),
             exit = fadeOut(animationSpec = tween(220)),
             modifier = Modifier.fillMaxSize()
@@ -762,15 +1188,8 @@ fun PlayerScreen(
                                 modifier = Modifier
                                     .size(20.dp)
                                     .bounceClick {
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null) {
-                                            try {
-                                                val params = PictureInPictureParams.Builder()
-                                                    .setAspectRatio(Rational(16, 9))
-                                                    .build()
-                                                activity.enterPictureInPictureMode(params)
-                                            } catch (_: Exception) {
-                                                Toast.makeText(context, "PiP rejimi qo'llab-quvvatlanmaydi", Toast.LENGTH_SHORT).show()
-                                            }
+                                        if (!enterPip()) {
+                                            Toast.makeText(context, "PiP rejimi qo'llab-quvvatlanmaydi", Toast.LENGTH_SHORT).show()
                                         }
                                         lastInteractionTick++
                                     }
@@ -934,7 +1353,7 @@ fun PlayerScreen(
                         modifier = Modifier
                             .size(78.dp)
                             .bounceClick {
-                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                togglePlayback()
                                 lastInteractionTick++
                             }
                             .clip(CircleShape)
@@ -1174,7 +1593,7 @@ fun PlayerScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         GlassBottomPill(
-                            text = if (w2gRoomCode != null) "🟢 $w2gRoomCode • 👥 $w2gViewers" else "👥 ${tr("Birga ko'rish", "Watch Party", "Вместе")}",
+                            text = if (w2gRoomCode != null) "🟢 $w2gRoomCode • 👥 $w2gViewers" + (if (w2gUnread > 0) " • 💬 $w2gUnread" else "") else "👥 ${tr("Birga ko'rish", "Watch Party", "Вместе")}",
                             isSelected = activeBottomSheet == "w2g" || w2gRoomCode != null,
                             onClick = {
                                 activeBottomSheet = if (activeBottomSheet == "w2g") null else "w2g"
@@ -1197,26 +1616,42 @@ fun PlayerScreen(
 
         // 3b. Floating Liquid Glass Skip Intro / Outro Button (appears automatically during OP/ED/Recap)
         val curSec = currentPosition / 1000.0
-        val activeSkipTarget: Pair<String, Double>? = remember(curSec, skipOp, skipEd, skipRecap) {
+        // kind, button text, end second
+        val activeSkipTarget: Triple<String, String, Double>? = remember(curSec, skipOp, skipEd, skipRecap) {
             when {
                 skipOp != null && curSec >= skipOp!!.first && curSec < skipOp!!.second - 1.5 ->
-                    tr("Intro o'tkazish", "Skip Intro", "Пропустить опенинг") to skipOp!!.second
+                    Triple("op", tr("Intro o'tkazish", "Skip Intro", "Пропустить опенинг"), skipOp!!.second)
                 skipRecap != null && curSec >= skipRecap!!.first && curSec < skipRecap!!.second - 1.5 ->
-                    tr("Takrorni o'tkazish", "Skip Recap", "Пропустить повтор") to skipRecap!!.second
+                    Triple("recap", tr("Takrorni o'tkazish", "Skip Recap", "Пропустить повтор"), skipRecap!!.second)
                 skipEd != null && curSec >= skipEd!!.first && curSec < skipEd!!.second - 1.5 ->
-                    tr("Outro o'tkazish", "Skip Outro", "Пропустить эндинг") to skipEd!!.second
+                    Triple("ed", tr("Outro o'tkazish", "Skip Outro", "Пропустить эндинг"), skipEd!!.second)
                 else -> null
             }
         }
+        // Skipped once per episode, so rewinding lets the user watch the opening.
+        val autoSkipped = remember(slug, currentEpNum) { mutableSetOf<String>() }
+        LaunchedEffect(activeSkipTarget?.first) {
+            val (kind, _, endSec) = activeSkipTarget ?: return@LaunchedEffect
+            val wanted = if (kind == "ed") AppSettings.autoSkipOutro else AppSettings.autoSkipIntro
+            if (wanted && !isPartyGuest && autoSkipped.add(kind)) {
+                exoPlayer.seekTo((endSec * 1000.0).toLong())
+                seekIndicatorText = when (kind) {
+                    "ed" -> tr("Outro o'tkazildi", "Outro skipped", "Эндинг пропущен")
+                    "recap" -> tr("Takror o'tkazildi", "Recap skipped", "Повтор пропущен")
+                    else -> tr("Intro o'tkazildi", "Intro skipped", "Опенинг пропущен")
+                }
+            }
+        }
         AnimatedVisibility(
-            visible = activeSkipTarget != null,
+            visible = activeSkipTarget != null && !isInPip && !isPartyGuest &&
+                nextCountdown == null && activeBottomSheet == null,
             enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
             exit = fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(end = 24.dp, bottom = 128.dp)
         ) {
-            activeSkipTarget?.let { (label, targetSec) ->
+            activeSkipTarget?.let { (_, label, targetSec) ->
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
@@ -1224,9 +1659,6 @@ fun PlayerScreen(
                         .border(1.dp, GlassBorderBrush, RoundedCornerShape(50))
                         .clickable {
                             exoPlayer.seekTo((targetSec * 1000.0).toLong())
-                            w2gRoomCode?.let { rc ->
-                                scope.launch { DarkmoraApi.w2gSync(rc, currentEpNum, targetSec, exoPlayer.isPlaying) }
-                            }
                         }
                         .padding(horizontal = 18.dp, vertical = 10.dp)
                 ) {
@@ -1240,12 +1672,66 @@ fun PlayerScreen(
             }
         }
 
-        // Watch2Gether Live Sync + Chat + Voice + Members Loop
-        LaunchedEffect(w2gRoomCode) {
+        // Next episode card
+        AnimatedVisibility(
+            visible = nextCountdown != null && nextEpisode != null && !isInPip,
+            enter = fadeIn(tween(220)) + slideInHorizontally(tween(320)) { it / 2 },
+            exit = fadeOut(tween(160)),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 24.dp, bottom = 128.dp)
+        ) {
+            nextEpisode?.let { next ->
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color(0xE6121726))
+                        .border(1.dp, GlassBorderBrush, RoundedCornerShape(22.dp))
+                        .padding(start = 18.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column {
+                        Text(
+                            text = tr("Keyingi qism", "Next episode", "Следующая серия"),
+                            color = Color(0xB3FFFFFF),
+                            fontSize = 11.5.sp
+                        )
+                        Text(
+                            text = "${next.qism}-${tr("qism", "ep", "сер.")}",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    val left = nextCountdown ?: 0
+                    GlassBottomPill(
+                        text = tr("Ko'rish", "Play", "Смотреть") + if (left > 0) " · $left" else "",
+                        isSelected = true,
+                        onClick = {
+                            nextCountdown = null
+                            switchEpisode(next)
+                        }
+                    )
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = tr("Bekor qilish", "Cancel", "Отмена"),
+                        tint = Color.White,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .bounceClick { nextCountdown = null }
+                            .padding(7.dp)
+                    )
+                }
+            }
+        }
+
+        // Watch party: room state, members and messages
+        LaunchedEffect(w2gRoomCode, exoPlayer) {
             val code = w2gRoomCode ?: return@LaunchedEffect
-            w2gLastMsgId = 0
-            w2gMessages = emptyList()
-            w2gMembers = emptyList()
+            var firstLoad = w2gLastMsgId == 0
+            var lastDriftFixAt = 0L
+            var missingEpisodeShown = -1
             while (w2gRoomCode == code) {
                 try {
                     val st = DarkmoraApi.w2gState(
@@ -1256,37 +1742,131 @@ fun PlayerScreen(
                         username = w2gUsername,
                         avatar = w2gUserAvatar
                     )
-                    if (st.ok && st.room != null) {
-                        val rm = st.room
-                        w2gViewers = rm.viewers
-                        st.members?.let { if (it.isNotEmpty()) w2gMembers = it }
-                        if (rm.updatedAt > w2gLastUpdated + 0.05) {
-                            w2gLastUpdated = rm.updatedAt
-                            val drift = kotlin.math.abs((exoPlayer.currentPosition / 1000.0) - rm.currentTime)
-                            if (drift > 2.0) {
+                    val rm = st.room
+                    if (!st.ok || rm == null) {
+                        // The server answered that the room is gone; a network failure throws instead.
+                        leaveParty()
+                        Toast.makeText(
+                            context,
+                            st.error ?: tr("Xona yopilgan", "The room is closed", "Комната закрыта"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        break
+                    }
+                    w2gViewers = rm.viewers
+                    w2gHostId = rm.hostId
+                    w2gMembers = st.members.orEmpty()
+
+                    if (rm.hostId != w2gClientId) {
+                        val changed = rm.updatedAt > w2gLastUpdated + 0.05
+                        val otherVideo = rm.ep != currentEpNum || (rm.slug.isNotBlank() && rm.slug != slug)
+                        val opened = !otherVideo || followRoomEpisode(rm.slug, rm.ep, (rm.currentTime * 1000.0).toLong())
+                        if (!opened) {
+                            if (missingEpisodeShown != rm.ep) {
+                                missingEpisodeShown = rm.ep
+                                Toast.makeText(
+                                    context,
+                                    tr("Xonadagi qism topilmadi", "The room's episode is not available", "Серия из комнаты не найдена"),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        } else if (!otherVideo) {
+                            val now = System.currentTimeMillis()
+                            val drift = kotlin.math.abs(exoPlayer.currentPosition / 1000.0 - rm.currentTime)
+                            val insideVideo = duration <= 0L || rm.currentTime * 1000.0 < duration
+                            // Between host actions only a large lag is corrected, and not too often,
+                            // or a slow connection would keep jumping.
+                            val lagging = exoPlayer.isPlaying && drift > 5.0 && now - lastDriftFixAt > 15_000L
+                            if (insideVideo && ((changed && drift > 2.0) || lagging)) {
+                                lastDriftFixAt = now
                                 exoPlayer.seekTo((rm.currentTime * 1000.0).toLong())
                             }
-                            if (rm.isPlaying && !exoPlayer.isPlaying) exoPlayer.play()
-                            else if (!rm.isPlaying && exoPlayer.isPlaying) exoPlayer.pause()
+                            if (changed && rm.isPlaying != exoPlayer.playWhenReady) {
+                                if (rm.isPlaying) exoPlayer.play() else exoPlayer.pause()
+                            }
                         }
-                        val incoming = st.messages.orEmpty()
-                        if (incoming.isNotEmpty()) {
-                            val hadBefore = w2gLastMsgId > 0
-                            val updated = (w2gMessages + incoming).distinctBy { it.id }.takeLast(35)
-                            w2gMessages = updated
-                            val maxId = incoming.maxOfOrNull { it.id } ?: w2gLastMsgId
-                            if (maxId > w2gLastMsgId) w2gLastMsgId = maxId
-                            if (hadBefore) {
-                                val lastMsg = incoming.last()
-                                w2gFloatBanner = if (lastMsg.isReaction == 1) "${lastMsg.name}: ${lastMsg.text}" else "${lastMsg.name}: ${lastMsg.text}"
-                                if (lastMsg.msgType == "voice" && lastMsg.audioUrl.isNotBlank() && lastMsg.clientId != w2gClientId && w2gVoiceAutoPlay) {
-                                    playW2gVoice(lastMsg.audioUrl)
+                        // After opening another episode the next round sets play or pause.
+                        if (changed && !otherVideo) w2gLastUpdated = rm.updatedAt
+                    }
+
+                    val incoming = st.messages.orEmpty().filter { it.id > w2gLastMsgId }
+                    if (incoming.isNotEmpty()) {
+                        w2gMessages = (w2gMessages + incoming).takeLast(100)
+                        w2gLastMsgId = incoming.maxOf { it.id }
+                        if (!firstLoad) {
+                            incoming.filter { it.isReaction == 1 }.takeLast(6).forEach { m ->
+                                flyingReactions.add(Triple(m.id, m.text, m.id % 5))
+                            }
+                            val fromOthers = incoming.filter { it.clientId != w2gClientId && it.msgType != "system" }
+                            if (activeBottomSheet != "w2g") {
+                                w2gUnread += fromOthers.count { it.isReaction != 1 }
+                                fromOthers.lastOrNull { it.isReaction != 1 }?.let { m ->
+                                    if (AppSettings.chatBanners) w2gFloatBanner = "${m.name}: ${m.text}"
                                 }
+                            }
+                            fromOthers.lastOrNull { it.msgType == "voice" }?.let { m ->
+                                if (AppSettings.chatVoiceAutoPlay && !w2gIsRecording) playW2gVoice(m)
                             }
                         }
                     }
+                    firstLoad = false
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {}
-                delay(1600L)
+                // Sending a message ends the wait early, so it shows up at once.
+                withTimeoutOrNull(1600L) { w2gPollNow.receive() }
+            }
+        }
+
+        // The host reports every play, pause, seek and episode change to the room.
+        LaunchedEffect(w2gRoomCode, isPartyHost, exoPlayer) {
+            val code = w2gRoomCode ?: return@LaunchedEffect
+            if (!isPartyHost) return@LaunchedEffect
+            var sentEp = -1
+            var sentPlaying = false
+            var sentPosition = 0.0
+            var sentAt = 0L
+            while (true) {
+                val now = System.currentTimeMillis()
+                val playing = exoPlayer.playWhenReady && exoPlayer.playbackState != Player.STATE_ENDED
+                val position = exoPlayer.currentPosition / 1000.0
+                val expected = sentPosition + if (sentPlaying) (now - sentAt) / 1000.0 else 0.0
+                if (currentEpNum != sentEp || playing != sentPlaying || kotlin.math.abs(position - expected) > 1.5) {
+                    if (loadedEpNum == currentEpNum &&
+                        DarkmoraApi.w2gSync(code, w2gClientId, currentEpNum, position, playing)
+                    ) {
+                        sentEp = currentEpNum
+                        sentPlaying = playing
+                        sentPosition = position
+                        sentAt = now
+                    }
+                }
+                delay(700L)
+            }
+        }
+
+        LaunchedEffect(activeBottomSheet) {
+            if (activeBottomSheet == "w2g") {
+                w2gUnread = 0
+                w2gFloatBanner = null
+            }
+        }
+
+        if (!isInPip) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 30.dp, bottom = 96.dp)
+            ) {
+                flyingReactions.toList().forEach { reaction ->
+                    key(reaction.first) {
+                        FlyingReaction(
+                            emoji = reaction.second,
+                            lane = reaction.third,
+                            onEnd = { flyingReactions.remove(reaction) }
+                        )
+                    }
+                }
             }
         }
 
@@ -1300,7 +1880,7 @@ fun PlayerScreen(
 
         // Floating Live W2G Message / Reaction Banner (visible even when chat panel is closed)
         AnimatedVisibility(
-            visible = w2gFloatBanner != null && w2gRoomCode != null,
+            visible = w2gFloatBanner != null && w2gRoomCode != null && !isInPip,
             enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 2 },
             exit = fadeOut(tween(220)),
             modifier = Modifier
@@ -1312,6 +1892,8 @@ fun PlayerScreen(
                     .clip(RoundedCornerShape(50))
                     .background(Color(0xCC121726))
                     .border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(50))
+                    .clickable { activeBottomSheet = "w2g" }
+                    .widthIn(max = 360.dp)
                     .padding(horizontal = 14.dp, vertical = 7.dp)
             ) {
                 Text(
@@ -1326,18 +1908,20 @@ fun PlayerScreen(
         }
 
         // 4. Interactive Liquid Glass Popover Card for [W2G Chat+Voice / Info / Continue Watching / TV Cast / Audio / Speed]
+        val showPartyPanel = activeBottomSheet == "w2g" && w2gRoomCode != null
         AnimatedVisibility(
-            visible = activeBottomSheet != null,
+            visible = activeBottomSheet != null && !showPartyPanel,
             enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 },
             exit = fadeOut(tween(150)) + slideOutVertically(tween(180)) { it / 2 },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .imePadding()
                 .padding(horizontal = 24.dp, vertical = 64.dp)
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = if (activeBottomSheet == "w2g") 295.dp else 210.dp)
+                    .heightIn(max = 210.dp)
                     .clip(RoundedCornerShape(24.dp))
                     .background(
                         Brush.verticalGradient(
@@ -1358,398 +1942,65 @@ fun PlayerScreen(
                     "w2g" -> {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            // Header Row: Room Code + Voice Toggle + Share + Leave
+                            Text(
+                                text = tr("Birga ko'rish", "Watch together", "Смотреть вместе"),
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = tr(
+                                    "Xona oching va kodini do'stingizga yuboring. Video hammada bir vaqtda yuradi, yozishib va gaplashib ko'rasiz.",
+                                    "Open a room and send its code to a friend. The video plays in sync, with text and voice chat.",
+                                    "Откройте комнату и отправьте код другу. Видео идёт синхронно, есть чат и голосовые."
+                                ),
+                                color = Color(0xB3FFFFFF),
+                                fontSize = 12.5.sp,
+                                lineHeight = 17.sp
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = if (w2gRoomCode != null) "🟢 $w2gRoomCode • 👥 $w2gViewers" else "👥 ${tr("Birga ko'rish (Watch2Gether)", "Watch2Gether", "Смотреть вместе")}",
-                                    color = Color.White,
-                                    fontSize = 14.5.sp,
-                                    fontWeight = FontWeight.Bold
+                                GlassBottomPill(
+                                    text = if (w2gBusy) "…" else tr("Xona ochish", "Open a room", "Открыть комнату"),
+                                    isSelected = true,
+                                    onClick = { openPartyRoom() }
                                 )
-                                if (w2gRoomCode != null) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        GlassBottomPill(
-                                            text = if (w2gVoiceAutoPlay) "🔊 Ovoz: ON" else "🔇 Ovoz: OFF",
-                                            isSelected = w2gVoiceAutoPlay,
-                                            onClick = { w2gVoiceAutoPlay = !w2gVoiceAutoPlay }
-                                        )
-                                        GlassBottomPill(
-                                            text = "✈️ Ulashish",
-                                            isSelected = false,
-                                            onClick = {
-                                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                                    type = "text/plain"
-                                                    putExtra(Intent.EXTRA_TEXT, "🎬 $animeBaseTitle ($currentEpNum-qism) ni DarkMora'da birga ko'ramiz!\nXona kodi: $w2gRoomCode\n$w2gShareUrl")
-                                                }
-                                                context.startActivity(Intent.createChooser(sendIntent, "Xonani ulashish"))
-                                            }
-                                        )
-                                        GlassBottomPill(
-                                            text = "Chiqish",
-                                            isSelected = false,
-                                            onClick = {
-                                                w2gRoomCode = null
-                                                w2gShareUrl = ""
-                                                w2gMembers = emptyList()
-                                                w2gMessages = emptyList()
-                                                w2gSelectedMember = null
-                                                activeBottomSheet = null
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (w2gRoomCode == null) {
-                                // Create room OR Join room by code
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    GlassBottomPill(
-                                        text = "🎬 Xona ochish",
-                                        isSelected = true,
-                                        onClick = {
-                                            scope.launch {
-                                                try {
-                                                    val res = DarkmoraApi.w2gCreate(
-                                                        slug = slug.ifBlank { animeBaseTitle },
-                                                        animeTitle = animeBaseTitle,
-                                                        ep = currentEpNum,
-                                                        currentTime = exoPlayer.currentPosition / 1000.0,
-                                                        isPlaying = exoPlayer.isPlaying,
-                                                        clientId = w2gClientId,
-                                                        hostName = w2gUserName,
-                                                        username = w2gUsername,
-                                                        avatar = w2gUserAvatar
-                                                    )
-                                                    if (res.ok && !res.code.isNullOrBlank()) {
-                                                        w2gRoomCode = res.code
-                                                        w2gShareUrl = res.shareUrl ?: "https://d.darkmora.uz/#w2g/${res.code}"
-                                                        Toast.makeText(context, "Xona ochildi: ${res.code}", Toast.LENGTH_SHORT).show()
-                                                    }
-                                                } catch (_: Exception) {
-                                                    Toast.makeText(context, "Xona ochishda xatolik", Toast.LENGTH_SHORT).show()
-                                                }
-                                            }
-                                        }
-                                    )
-                                    OutlinedTextField(
-                                        value = w2gJoinInput,
-                                        onValueChange = { w2gJoinInput = it.uppercase().take(8) },
-                                        placeholder = { Text("Xona kodi...", color = Color(0x88FFFFFF), fontSize = 12.sp) },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(50),
-                                        colors = OutlinedTextFieldDefaults.colors(
-                                            focusedBorderColor = Color(0xAAFFFFFF),
-                                            unfocusedBorderColor = Color(0x44FFFFFF),
-                                            focusedContainerColor = Color(0x22FFFFFF),
-                                            unfocusedContainerColor = Color(0x14FFFFFF),
-                                            focusedTextColor = Color.White,
-                                            unfocusedTextColor = Color.White,
-                                            cursorColor = Color.White
-                                        ),
-                                        modifier = Modifier.weight(1f).height(46.dp)
-                                    )
-                                    GlassBottomPill(
-                                        text = "Kirish",
-                                        isSelected = w2gJoinInput.length >= 4,
-                                        onClick = {
-                                            val code = w2gJoinInput.trim().uppercase()
-                                            if (code.length < 4) {
-                                                Toast.makeText(context, "Xona kodini kiriting", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                w2gRoomCode = code
-                                                w2gShareUrl = "https://d.darkmora.uz/#w2g/$code"
-                                                w2gJoinInput = ""
-                                                Toast.makeText(context, "Xonaga ulandiz: $code", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                    )
-                                }
-                            } else {
-                                // 1. Active Room Members Strip (User Profiles with Avatars & Online Dots)
-                                val displayMembers = w2gMembers.ifEmpty {
-                                    listOf(W2gMemberItem(w2gClientId, w2gUserName, w2gUsername, w2gUserAvatar, true))
-                                }
-                                LazyRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    items(displayMembers) { member ->
-                                        val isSel = w2gSelectedMember?.clientId == member.clientId
-                                        Row(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(50))
-                                                .background(if (isSel) Color(0x3838BDF8) else Color(0x1EFFFFFF))
-                                                .border(
-                                                    1.dp,
-                                                    if (isSel) Color(0xAA38BDF8) else Color(0x33FFFFFF),
-                                                    RoundedCornerShape(50)
-                                                )
-                                                .clickable {
-                                                    w2gSelectedMember = if (isSel) null else member
-                                                }
-                                                .padding(start = 4.dp, end = 9.dp, top = 3.dp, bottom = 3.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            if (member.avatar.isNotBlank()) {
-                                                AsyncImage(
-                                                    model = member.avatar,
-                                                    contentDescription = member.name,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.size(22.dp).clip(CircleShape)
-                                                )
-                                            } else {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(22.dp)
-                                                        .clip(CircleShape)
-                                                        .background(Brush.linearGradient(listOf(Color(0xFF38BDF8), Color(0xFF8B5CF6)))),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Text(
-                                                        text = member.name.take(1).uppercase(),
-                                                        color = Color.White,
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.Bold
-                                                    )
-                                                }
-                                            }
-                                            Text(
-                                                text = (if (member.isHost) "👑 " else "") + member.name,
-                                                color = Color.White,
-                                                fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1
-                                            )
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(6.dp)
-                                                    .clip(CircleShape)
-                                                    .background(Color(0xFF22C55E))
-                                            )
-                                        }
-                                    }
-                                }
-
-                                // Selected User Profile Mini Card
-                                w2gSelectedMember?.let { prof ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(Color(0x2838BDF8))
-                                            .border(0.8.dp, Color(0x5538BDF8), RoundedCornerShape(14.dp))
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
+                                OutlinedTextField(
+                                    value = w2gJoinInput,
+                                    onValueChange = { w2gJoinInput = it.take(200) },
+                                    placeholder = {
                                         Text(
-                                            text = "👤 ${prof.name}" +
-                                                (if (prof.username.isNotBlank()) " (@${prof.username})" else "") +
-                                                (if (prof.isHost) " • 👑 Xona egasi" else " • 🟢 Onlayn"),
-                                            color = Color.White,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Medium
+                                            tr("Xona kodi yoki havola", "Room code or link", "Код или ссылка"),
+                                            color = Color(0x88FFFFFF),
+                                            fontSize = 13.sp
                                         )
-                                        Text(
-                                            text = "✕",
-                                            color = Color(0xAAFFFFFF),
-                                            fontSize = 12.sp,
-                                            modifier = Modifier.clickable { w2gSelectedMember = null }
-                                        )
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(50),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = Color(0xAAFFFFFF),
+                                        unfocusedBorderColor = Color(0x44FFFFFF),
+                                        focusedContainerColor = Color(0x22FFFFFF),
+                                        unfocusedContainerColor = Color(0x14FFFFFF),
+                                        focusedTextColor = Color.White,
+                                        unfocusedTextColor = Color.White,
+                                        cursorColor = Color.White
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                GlassBottomPill(
+                                    text = tr("Kirish", "Join", "Войти"),
+                                    isSelected = w2gJoinInput.length >= 4,
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        joinPartyRoom()
                                     }
-                                }
-
-                                // 2. Live Chat & Voice Messages Scrollable Area
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f, fill = false)
-                                        .heightIn(min = 66.dp, max = 112.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(Color(0x28000000))
-                                        .border(0.8.dp, Color(0x24FFFFFF), RoundedCornerShape(14.dp))
-                                        .verticalScroll(rememberScrollState())
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    if (w2gMessages.isEmpty()) {
-                                        Text(
-                                            text = "Hali xabar yo'q — yozing yoki 🎙️ bosib gapiring!",
-                                            color = Color(0x99FFFFFF),
-                                            fontSize = 11.5.sp
-                                        )
-                                    } else {
-                                        w2gMessages.forEach { msg ->
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                if (msg.avatar.isNotBlank()) {
-                                                    AsyncImage(
-                                                        model = msg.avatar,
-                                                        contentDescription = msg.name,
-                                                        contentScale = ContentScale.Crop,
-                                                        modifier = Modifier.size(20.dp).clip(CircleShape)
-                                                    )
-                                                } else {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(20.dp)
-                                                            .clip(CircleShape)
-                                                            .background(Color(0x33FFFFFF)),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Text(
-                                                            msg.name.take(1).uppercase(),
-                                                            color = Color.White,
-                                                            fontSize = 9.5.sp,
-                                                            fontWeight = FontWeight.Bold
-                                                        )
-                                                    }
-                                                }
-                                                Text(
-                                                    text = "${msg.name}:",
-                                                    color = Color(0xFF7DD3FC),
-                                                    fontSize = 11.5.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                                if (msg.msgType == "voice" && msg.audioUrl.isNotBlank()) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(50))
-                                                            .background(Color(0x4438BDF8))
-                                                            .border(0.8.dp, Color(0x8838BDF8), RoundedCornerShape(50))
-                                                            .clickable { playW2gVoice(msg.audioUrl) }
-                                                            .padding(horizontal = 9.dp, vertical = 3.dp)
-                                                    ) {
-                                                        Text(
-                                                            text = "▶ 🎙️ ${max(1, msg.duration.toInt())}s",
-                                                            color = Color.White,
-                                                            fontSize = 11.sp,
-                                                            fontWeight = FontWeight.Bold
-                                                        )
-                                                    }
-                                                } else {
-                                                    Text(
-                                                        text = msg.text,
-                                                        color = Color.White,
-                                                        fontSize = 12.sp,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // 3. Quick Reactions + Voice Record + Chat Input Row
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    // Mic button (Voice Chat)
-                                    Box(
-                                        modifier = Modifier
-                                            .height(42.dp)
-                                            .clip(RoundedCornerShape(50))
-                                            .background(if (w2gIsRecording) Color(0xDDF43F5E) else Color(0x2AFFFFFF))
-                                            .border(1.dp, if (w2gIsRecording) Color.White else Color(0x44FFFFFF), RoundedCornerShape(50))
-                                            .clickable {
-                                                if (w2gIsRecording) {
-                                                    stopAndSendW2gVoice()
-                                                } else {
-                                                    val hasPerm = ContextCompat.checkSelfPermission(
-                                                        context,
-                                                        Manifest.permission.RECORD_AUDIO
-                                                    ) == PackageManager.PERMISSION_GRANTED
-                                                    if (hasPerm) startW2gVoiceRecording()
-                                                    else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                                }
-                                            }
-                                            .padding(horizontal = 12.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = if (w2gIsRecording) "⏹ ${w2gRecSeconds}s" else "🎙️",
-                                            color = Color.White,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    // Quick emoji reactions
-                                    listOf("🔥", "😂", "❤️").forEach { em ->
-                                        Box(
-                                            modifier = Modifier
-                                                .size(38.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(0x1EFFFFFF))
-                                                .clickable {
-                                                    w2gRoomCode?.let { rc ->
-                                                        scope.launch {
-                                                            DarkmoraApi.w2gChat(rc, w2gClientId, w2gUserName, em, true, w2gUsername, w2gUserAvatar)
-                                                        }
-                                                    }
-                                                },
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(em, fontSize = 15.sp)
-                                        }
-                                    }
-
-                                    // Chat Text Input
-                                    OutlinedTextField(
-                                        value = w2gChatInput,
-                                        onValueChange = { w2gChatInput = it.take(180) },
-                                        placeholder = { Text("Xabar yozing...", color = Color(0x88FFFFFF), fontSize = 12.sp) },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(50),
-                                        colors = OutlinedTextFieldDefaults.colors(
-                                            focusedBorderColor = Color(0xAAFFFFFF),
-                                            unfocusedBorderColor = Color(0x44FFFFFF),
-                                            focusedContainerColor = Color(0x22FFFFFF),
-                                            unfocusedContainerColor = Color(0x14FFFFFF),
-                                            focusedTextColor = Color.White,
-                                            unfocusedTextColor = Color.White,
-                                            cursorColor = Color.White
-                                        ),
-                                        modifier = Modifier.weight(1f).height(46.dp)
-                                    )
-
-                                    // Send Button
-                                    Box(
-                                        modifier = Modifier
-                                            .size(42.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White)
-                                            .clickable {
-                                                val txt = w2gChatInput.trim()
-                                                val rc = w2gRoomCode
-                                                if (txt.isNotEmpty() && rc != null) {
-                                                    w2gChatInput = ""
-                                                    scope.launch {
-                                                        DarkmoraApi.w2gChat(rc, w2gClientId, w2gUserName, txt, false, w2gUsername, w2gUserAvatar)
-                                                    }
-                                                }
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Default.Send, "Yuborish", tint = Color.Black, modifier = Modifier.size(18.dp))
-                                    }
-                                }
+                                )
                             }
                         }
                     }
@@ -2176,7 +2427,6 @@ fun PlayerScreen(
                                     isSelected = !audioBoostEnabled,
                                     onClick = {
                                         audioBoostEnabled = false
-                                        exoPlayer.volume = volumeFraction
                                         activeBottomSheet = null
                                     }
                                 )
@@ -2185,7 +2435,6 @@ fun PlayerScreen(
                                     isSelected = audioBoostEnabled,
                                     onClick = {
                                         audioBoostEnabled = true
-                                        exoPlayer.volume = 1.0f
                                         activeBottomSheet = null
                                     }
                                 )
@@ -2203,7 +2452,6 @@ fun PlayerScreen(
                                         isSelected = playbackSpeed == spd,
                                         onClick = {
                                             playbackSpeed = spd
-                                            exoPlayer.playbackParameters = PlaybackParameters(spd)
                                             activeBottomSheet = null
                                         }
                                     )
@@ -2215,8 +2463,64 @@ fun PlayerScreen(
             }
         }
 
+        // 4b. Watch party chat: slides in from the right and leaves the video visible
+        AnimatedVisibility(
+            visible = showPartyPanel,
+            enter = slideInHorizontally(tween(320, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(200)),
+            exit = slideOutHorizontally(tween(240, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(200)),
+            modifier = Modifier.align(Alignment.CenterEnd)
+        ) {
+            WatchPartyPanel(
+                roomCode = w2gRoomCode.orEmpty(),
+                myId = w2gClientId,
+                isHost = isPartyHost,
+                members = w2gMembers,
+                messages = w2gMessages,
+                input = w2gChatInput,
+                onInputChange = { w2gChatInput = it },
+                isSending = w2gSending,
+                onSend = { sendPartyMessage(w2gChatInput.trim(), false) },
+                onReaction = { sendPartyMessage(it, true) },
+                isRecording = w2gIsRecording,
+                recordSeconds = w2gRecSeconds,
+                onMicClick = {
+                    if (w2gIsRecording) {
+                        stopAndSendW2gVoice()
+                    } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        stopW2gVoice()
+                        startW2gVoiceRecording()
+                    } else {
+                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                onCancelRecording = { cancelW2gRecording() },
+                playingVoiceId = w2gPlayingVoiceId,
+                onVoiceClick = { if (w2gPlayingVoiceId == it.id) stopW2gVoice() else playW2gVoice(it) },
+                onShare = {
+                    val text = "🎬 $animeBaseTitle ($currentEpNum-qism) ni DarkMora'da birga ko'ramiz!\n" +
+                        "Xona kodi: $w2gRoomCode\n$w2gShareUrl"
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, text)
+                    }
+                    context.startActivity(Intent.createChooser(sendIntent, tr("Ulashish", "Share", "Поделиться")))
+                },
+                onLeave = { leaveParty() },
+                onClose = {
+                    focusManager.clearFocus()
+                    activeBottomSheet = null
+                },
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(330.dp)
+                    .imePadding()
+            )
+        }
+
         // 5. Buffering Indicator when controls are hidden
-        if (isBuffering && !showControls && errorMessage == null) {
+        if (isBuffering && (!showControls || isInPip) && errorMessage == null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = Color.White, strokeWidth = 2.8.dp, modifier = Modifier.size(42.dp))
             }
@@ -2263,11 +2567,7 @@ fun PlayerScreen(
                         GlassBottomPill(
                             text = "Qayta yuklash",
                             isSelected = true,
-                            onClick = {
-                                errorMessage = null
-                                isBuffering = true
-                                retryKey++
-                            }
+                            onClick = { retryPlayback() }
                         )
                     }
                 }

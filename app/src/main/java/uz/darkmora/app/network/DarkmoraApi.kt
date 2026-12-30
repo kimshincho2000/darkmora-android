@@ -286,11 +286,18 @@ object DarkmoraApi {
 
     // --- ANISKIP (INTRO / OUTRO TIMESTAMPS) & WATCH2GETHER ---
 
-    private const val WEB_API_URL = "https://d.darkmora.uz/api.php"
+    // Same rooms and skip times as the website, so a room code works in both.
+    private const val PARTY_API_URL = "https://darkmora.uz/w2g_api.php"
 
-    suspend fun getAniSkip(malId: Int, ep: Int): AniSkipResponse = withContext(Dispatchers.IO) {
+    /** [durationSec] is 0 at first; the server asks for it when it only has approximate times. */
+    suspend fun getAniSkip(
+        animeId: Int,
+        malId: Int,
+        ep: Int,
+        durationSec: Int = 0
+    ): AniSkipResponse = withContext(Dispatchers.IO) {
         val req = Request.Builder()
-            .url("$WEB_API_URL?action=aniskip&mal_id=$malId&ep=$ep")
+            .url("$PARTY_API_URL?action=aniskip&id=$animeId&mal_id=$malId&ep=$ep&dur=$durationSec")
             .build()
         executeJson(req)
     }
@@ -318,7 +325,7 @@ object DarkmoraApi {
             "avatar" to avatar
         )
         val req = Request.Builder()
-            .url("$WEB_API_URL?action=w2g_create")
+            .url("$PARTY_API_URL?action=w2g_create")
             .post(gson.toJson(payload).toRequestBody(JSON_MEDIA))
             .build()
         executeJson(req)
@@ -334,27 +341,37 @@ object DarkmoraApi {
     ): W2gStateResponse = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url(
-                "$WEB_API_URL?action=w2g_state&room=${enc(room)}&client_id=${enc(clientId)}" +
+                "$PARTY_API_URL?action=w2g_state&room=${enc(room)}&client_id=${enc(clientId)}" +
                     "&name=${enc(name)}&username=${enc(username)}&avatar=${enc(avatar)}&after_id=$afterId"
             )
             .build()
         executeJson(req)
     }
 
-    suspend fun w2gSync(room: String, ep: Int, currentTime: Double, isPlaying: Boolean) = withContext(Dispatchers.IO) {
+    /** Only the host's [clientId] moves the room; the server ignores everyone else. */
+    suspend fun w2gSync(
+        room: String,
+        clientId: String,
+        ep: Int,
+        currentTime: Double,
+        isPlaying: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
         try {
             val payload = mapOf(
                 "room" to room,
+                "client_id" to clientId,
                 "ep" to ep,
                 "current_time" to currentTime,
                 "is_playing" to isPlaying
             )
             val req = Request.Builder()
-                .url("$WEB_API_URL?action=w2g_sync")
+                .url("$PARTY_API_URL?action=w2g_sync")
                 .post(gson.toJson(payload).toRequestBody(JSON_MEDIA))
                 .build()
-            client.newCall(req).execute().close()
-        } catch (_: Exception) {}
+            executeJson<W2gActionResponse>(req).ok
+        } catch (_: Exception) {
+            false
+        }
     }
 
     suspend fun w2gChat(
@@ -365,23 +382,21 @@ object DarkmoraApi {
         isReaction: Boolean = false,
         username: String = "",
         avatar: String = ""
-    ) = withContext(Dispatchers.IO) {
-        try {
-            val payload = mapOf(
-                "room" to room,
-                "client_id" to clientId,
-                "name" to name,
-                "username" to username,
-                "avatar" to avatar,
-                "text" to text,
-                "is_reaction" to if (isReaction) 1 else 0
-            )
-            val req = Request.Builder()
-                .url("$WEB_API_URL?action=w2g_chat")
-                .post(gson.toJson(payload).toRequestBody(JSON_MEDIA))
-                .build()
-            client.newCall(req).execute().close()
-        } catch (_: Exception) {}
+    ): W2gActionResponse = withContext(Dispatchers.IO) {
+        val payload = mapOf(
+            "room" to room,
+            "client_id" to clientId,
+            "name" to name,
+            "username" to username,
+            "avatar" to avatar,
+            "text" to text,
+            "is_reaction" to if (isReaction) 1 else 0
+        )
+        val req = Request.Builder()
+            .url("$PARTY_API_URL?action=w2g_chat")
+            .post(gson.toJson(payload).toRequestBody(JSON_MEDIA))
+            .build()
+        executeJson(req)
     }
 
     suspend fun w2gVoice(
@@ -393,25 +408,21 @@ object DarkmoraApi {
         duration: Double = 2.0,
         username: String = "",
         avatar: String = ""
-    ): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val payload = mapOf(
-                "room" to room,
-                "client_id" to clientId,
-                "name" to name,
-                "username" to username,
-                "avatar" to avatar,
-                "audio_b64" to audioB64,
-                "ext" to ext,
-                "duration" to duration
-            )
-            val req = Request.Builder()
-                .url("$WEB_API_URL?action=w2g_voice")
-                .post(gson.toJson(payload).toRequestBody(JSON_MEDIA))
-                .build()
-            client.newCall(req).execute().use { it.isSuccessful }
-        } catch (_: Exception) {
-            false
-        }
+    ): W2gActionResponse = withContext(Dispatchers.IO) {
+        val payload = mapOf(
+            "room" to room,
+            "client_id" to clientId,
+            "name" to name,
+            "username" to username,
+            "avatar" to avatar,
+            "audio_b64" to audioB64,
+            "ext" to ext,
+            "duration" to duration
+        )
+        val req = Request.Builder()
+            .url("$PARTY_API_URL?action=w2g_voice")
+            .post(gson.toJson(payload).toRequestBody(JSON_MEDIA))
+            .build()
+        executeJson(req)
     }
 }

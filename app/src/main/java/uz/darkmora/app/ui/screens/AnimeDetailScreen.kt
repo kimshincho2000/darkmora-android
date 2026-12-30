@@ -20,6 +20,7 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -49,8 +50,10 @@ import uz.darkmora.app.data.AnimeComment
 import uz.darkmora.app.data.Episode
 import uz.darkmora.app.data.OfflineDownloadManager
 import uz.darkmora.app.data.UserSessionManager
+import uz.darkmora.app.data.WatchProgress
 import uz.darkmora.app.network.DarkmoraApi
 import uz.darkmora.app.ui.components.ShimmerBox
+import uz.darkmora.app.ui.components.WatchBar
 import uz.darkmora.app.ui.components.bounceClick
 import uz.darkmora.app.ui.theme.*
 import java.io.File
@@ -65,6 +68,7 @@ import kotlin.math.sin
 fun AnimeDetailScreen(
     slug: String,
     onBackClick: () -> Unit,
+    autoPlayEpisode: Int = 0,
     onPlayEpisode: (String, String, String, Int) -> Unit
 ) {
     val context = LocalContext.current
@@ -89,6 +93,10 @@ fun AnimeDetailScreen(
     var commentDraft by remember { mutableStateOf("") }
     var isSendingComment by remember { mutableStateOf(false) }
 
+    val watchedParts = remember(slug, WatchProgress.entries) {
+        WatchProgress.entries.filter { it.slug == slug }.associate { it.ep to if (it.isFinished) 1f else it.fraction }
+    }
+
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
@@ -105,6 +113,8 @@ fun AnimeDetailScreen(
                     episodes = res.data.episodes ?: emptyList()
                     if (anime != null) {
                         isFavorite = sessionManager.isFavorite(anime!!.id)
+                        // The page is ready; comments arrive on their own.
+                        isLoading = false
                         isLoadingComments = true
                         try {
                             val cRes = DarkmoraApi.getComments(anime!!.id, 60)
@@ -159,6 +169,15 @@ fun AnimeDetailScreen(
             return
         }
         openEpisodePlayer(a, ep)
+    }
+
+    // Opened from "Continue watching": goes on to the player once, then stays a normal page.
+    var autoPlayDone by rememberSaveable { mutableStateOf(autoPlayEpisode <= 0) }
+    LaunchedEffect(anime, episodes) {
+        val a = anime ?: return@LaunchedEffect
+        if (autoPlayDone || episodes.isEmpty()) return@LaunchedEffect
+        autoPlayDone = true
+        episodes.firstOrNull { it.qism == autoPlayEpisode }?.let { launchEpisode(a, it) }
     }
 
     fun handleDownloadClick(a: Anime, ep: Episode) {
@@ -747,6 +766,12 @@ fun AnimeDetailScreen(
                                     }
                                 }
 
+                                // How far this episode has been watched
+                                val watched = watchedParts[ep.qism] ?: 0f
+                                if (watched > 0f && activeDl == null) {
+                                    WatchBar(fraction = watched, track = DividerTone)
+                                }
+
                                 // Sleek razor-thin bottom progress line while actively downloading
                                 if (activeDl != null && !activeDl.isQueued) {
                                     Box(
@@ -807,6 +832,18 @@ fun AnimeDetailScreen(
                                                 color = if (isLastWatched) BgSurface else TextPrimary,
                                                 fontSize = 14.5.sp,
                                                 fontWeight = FontWeight.Bold
+                                            )
+                                        }
+
+                                        val watched = watchedParts[ep.qism] ?: 0f
+                                        if (watched > 0f && activeDl == null) {
+                                            WatchBar(
+                                                fraction = watched,
+                                                track = DividerTone,
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomCenter)
+                                                    .padding(horizontal = 10.dp)
+                                                    .padding(bottom = 7.dp)
                                             )
                                         }
 
