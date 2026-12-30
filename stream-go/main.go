@@ -149,6 +149,7 @@ type BotWorker struct {
 
 	ready         atomic.Bool
 	disabled      atomic.Bool
+	stopped       atomic.Bool
 	activeReqs    atomic.Int64
 	totalReqs     atomic.Int64
 	totalBytes    atomic.Int64
@@ -245,6 +246,7 @@ func (w *BotWorker) run(ctx context.Context, readyCh chan<- bool) {
 		log.Printf("BotWorker #%d (%s) stopped: %v", w.idx, w.botID, err)
 	}
 	w.ready.Store(false)
+	w.stopped.Store(true)
 	signalOnce(false)
 }
 
@@ -430,6 +432,9 @@ func (w *BotWorker) fetchChunk(ctx context.Context, doc *tg.Document, offset int
 type BotPool struct {
 	mu      sync.RWMutex
 	workers []*BotWorker
+	known   map[string]*BotWorker // every started bot by ID, including ones still connecting
+	lastTry map[string]time.Time  // by token
+	nextIdx int
 	rr      atomic.Uint64
 }
 
@@ -437,31 +442,20 @@ var pool = &BotPool{}
 
 func (p *BotPool) init(ctx context.Context, tokens []string) {
 	readyCh := make(chan bool, len(tokens))
-	workers := make([]*BotWorker, 0, len(tokens))
-	for i, tok := range tokens {
-		w := newBotWorker(tok, i)
-		workers = append(workers, w)
-		go w.run(ctx, readyCh)
-	}
+	started := p.syncTokens(tokens, time.Now(), func(w *BotWorker) { go w.run(ctx, readyCh) })
 	online := 0
 	deadline := time.After(25 * time.Second)
-	for i := 0; i < len(tokens); i++ {
+	for i := 0; i < started; i++ {
 		select {
 		case ok := <-readyCh:
 			if ok {
 				online++
 			}
 		case <-deadline:
-			i = len(tokens)
+			i = started
 		}
 	}
-	p.mu.Lock()
-	for _, w := range workers {
-		if w.ready.Load() {
-			p.workers = append(p.workers, w)
-		}
-	}
-	p.mu.Unlock()
+	p.admitReady()
 	log.Printf("Go BotPool active: %d / %d online workers", online, len(tokens))
 }
 
@@ -1721,7 +1715,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":         "ok",
 		"engine":         "go-gotd",
-		"version":        "1.5.3",
+		"version":        "1.5.4",
 		"uptime":         int(time.Since(startTime).Seconds()),
 		"go_heap_mb":     float64(mem.HeapAlloc) / (1024 * 1024),
 		"go_sys_mb":      float64(mem.Sys) / (1024 * 1024),
@@ -1789,6 +1783,7 @@ func main() {
 	tokens := loadBotTokens()
 	log.Printf("DarkMora Go Turbo Streamer v1.5 starting with %d bots on http://%s", len(tokens), listenAddr)
 	pool.init(ctx, tokens)
+	go pool.watchTokens(ctx)
 	initExtAnitoob(ctx)
 
 	// Bounded SHM cache writer pool (2 workers, no unbounded goroutines)
